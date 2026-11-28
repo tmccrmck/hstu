@@ -22,6 +22,7 @@ class NDCGAtK(keras.metrics.Metric):
 
     def update_state(self, y_true, y_pred, sample_weight=None):
         y_true = keras.ops.cast(y_true, "int32")
+        y_pred = keras.ops.convert_to_tensor(y_pred)
         k = min(self.k, int(y_pred.shape[-1]))
         # top-k indices per example: (batch, k)
         _, top_k_ids = keras.ops.top_k(y_pred, k=k)
@@ -75,6 +76,7 @@ class HRAtK(keras.metrics.Metric):
 
     def update_state(self, y_true, y_pred, sample_weight=None):
         y_true = keras.ops.cast(y_true, "int32")
+        y_pred = keras.ops.convert_to_tensor(y_pred)
         k = min(self.k, int(y_pred.shape[-1]))
         _, top_k_ids = keras.ops.top_k(y_pred, k=k)
         top_k_ids = keras.ops.cast(top_k_ids, "int32")
