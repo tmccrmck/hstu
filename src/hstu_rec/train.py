@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 
-def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled):
+def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled, seed=None):
     """Sampled softmax loss using keras.ops (backend-agnostic).
 
     Samples ``num_sampled`` negatives uniformly at random, then minimises
@@ -17,6 +17,7 @@ def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled):
         user_emb:    float tensor ``(batch, model_dim)``
         targets:     int tensor   ``(batch,)`` — 1-indexed true item IDs
         num_sampled: number of randomly-sampled negatives per step
+        seed:        ``keras.random.SeedGenerator`` (required for JAX tracing)
 
     Returns:
         Scalar mean loss.
@@ -28,7 +29,7 @@ def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled):
 
     # Sample negatives uniformly from real item IDs 1..vocab_size-1 (skip padding 0)
     sampled_ids = keras.random.randint(
-        shape=(num_sampled,), minval=1, maxval=vocab_size, dtype="int32"
+        shape=(num_sampled,), minval=1, maxval=vocab_size, dtype="int32", seed=seed
     )
 
     # True item logits: dot(user_emb[i], emb_table[targets[i]])  → (batch, 1)
@@ -200,6 +201,7 @@ def build_model(
             else:
                 self.time_bias = None
             self.last_token = LastNonPaddingToken(name="last_token")
+            self._seed_generator = keras.random.SeedGenerator()
             self._loss_tracker = keras.metrics.Mean(name="loss")
             self._ndcg_metric = NDCGAtK(k=10)
 
@@ -251,7 +253,8 @@ def build_model(
             """
             if training:
                 loss = _sampled_softmax_loss(
-                    self.embedding_table, y_pred, y, num_sampled
+                    self.embedding_table, y_pred, y, num_sampled,
+                    seed=self._seed_generator,
                 )
             else:
                 loss = keras.ops.mean(

@@ -28,8 +28,8 @@ def test_last_non_padding_token_basic():
         [7, 8, 0, 0],  # last real token at index 1
     ], dtype=tf.int32)
     out = layer(hidden, input_ids)
-    np.testing.assert_allclose(out[0].numpy(), [4, 0, 0])
-    np.testing.assert_allclose(out[1].numpy(), [6, 0, 0])
+    np.testing.assert_allclose(np.asarray(out[0]), [4, 0, 0])
+    np.testing.assert_allclose(np.asarray(out[1]), [6, 0, 0])
 
 
 @pytest.mark.slow
@@ -43,7 +43,7 @@ def test_last_non_padding_token_single_real():
     hidden = tf.constant([[[9, 1, 2], [0, 0, 0], [0, 0, 0]]], dtype=tf.float32)
     input_ids = tf.constant([[5, 0, 0]], dtype=tf.int32)
     out = layer(hidden, input_ids)
-    np.testing.assert_allclose(out[0].numpy(), [9, 1, 2])
+    np.testing.assert_allclose(np.asarray(out[0]), [9, 1, 2])
 
 
 @pytest.mark.slow

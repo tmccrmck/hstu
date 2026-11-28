@@ -19,7 +19,7 @@ def test_ndcg_perfect_rank():
     logits[:, 0] = 10.0  # item 0 always ranked #1
     y_true = tf.constant([0, 0], dtype=tf.int32)
     metric.update_state(y_true, tf.constant(logits))
-    assert metric.result().numpy() == pytest.approx(1.0)
+    assert float(metric.result()) == pytest.approx(1.0)
 
 
 @pytest.mark.slow
@@ -34,7 +34,7 @@ def test_ndcg_not_in_top_k():
     logits = np.arange(10, dtype="float32").reshape(1, 10)  # item 9 = highest
     y_true = tf.constant([0], dtype=tf.int32)
     metric.update_state(y_true, tf.constant(logits))
-    assert metric.result().numpy() == pytest.approx(0.0)
+    assert float(metric.result()) == pytest.approx(0.0)
 
 
 @pytest.mark.slow
@@ -52,7 +52,7 @@ def test_ndcg_second_rank():
     y_true = tf.constant([3], dtype=tf.int32)
     metric.update_state(y_true, tf.constant(logits))
     expected = math.log(2) / math.log(3)
-    assert metric.result().numpy() == pytest.approx(expected, rel=1e-5)
+    assert float(metric.result()) == pytest.approx(expected, rel=1e-5)
 
 
 @pytest.mark.slow
@@ -67,7 +67,7 @@ def test_ndcg_reset_state():
     logits[:, 0] = 10.0
     metric.update_state(tf.constant([0, 0]), tf.constant(logits))
     metric.reset_state()
-    assert metric.result().numpy() == pytest.approx(0.0)
+    assert float(metric.result()) == pytest.approx(0.0)
 
 
 @pytest.mark.slow
@@ -93,7 +93,7 @@ def test_hr_perfect():
     logits = np.zeros((3, 20), dtype="float32")
     logits[:, 0] = 10.0
     metric.update_state(tf.constant([0, 0, 0]), tf.constant(logits))
-    assert metric.result().numpy() == pytest.approx(1.0)
+    assert float(metric.result()) == pytest.approx(1.0)
 
 
 @pytest.mark.slow
@@ -106,7 +106,7 @@ def test_hr_miss():
     metric = HRAtK(k=3)
     logits = np.arange(10, dtype="float32").reshape(1, 10)  # item 9 highest
     metric.update_state(tf.constant([0]), tf.constant(logits))
-    assert metric.result().numpy() == pytest.approx(0.0)
+    assert float(metric.result()) == pytest.approx(0.0)
 
 
 @pytest.mark.slow
@@ -121,7 +121,7 @@ def test_hr_partial():
     logits[0, 3] = 10.0   # example 0: top-1 is item 3 ✓
     logits[1, 0] = 10.0   # example 1: top-1 is item 0, true is item 3 ✗
     metric.update_state(tf.constant([3, 3]), tf.constant(logits))
-    assert metric.result().numpy() == pytest.approx(0.5)
+    assert float(metric.result()) == pytest.approx(0.5)
 
 
 @pytest.mark.slow
@@ -161,4 +161,4 @@ def test_ndcg_batch_accumulation():
     metric.update_state(tf.constant([0]), tf.constant(logits2))  # item 0 is rank 20
 
     # Mean over 3 examples: (1 + 1 + 0) / 3
-    assert metric.result().numpy() == pytest.approx(2 / 3, rel=1e-5)
+    assert float(metric.result()) == pytest.approx(2 / 3, rel=1e-5)
