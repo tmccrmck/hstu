@@ -26,9 +26,9 @@ def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled):
     vocab_size = keras.ops.shape(emb_table)[0]
     batch_size = keras.ops.shape(user_emb)[0]
 
-    # Sample negatives uniformly: (num_sampled,)
+    # Sample negatives uniformly from real item IDs 1..vocab_size-1 (skip padding 0)
     sampled_ids = keras.random.randint(
-        shape=(num_sampled,), minval=0, maxval=vocab_size, dtype="int32"
+        shape=(num_sampled,), minval=1, maxval=vocab_size, dtype="int32"
     )
 
     # True item logits: dot(user_emb[i], emb_table[targets[i]])  → (batch, 1)
@@ -38,6 +38,13 @@ def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled):
     # Sampled logits: user_emb @ sampled_emb.T  → (batch, num_sampled)
     sampled_emb = keras.ops.take(emb_table, sampled_ids, axis=0)
     sampled_logits = keras.ops.matmul(user_emb, keras.ops.transpose(sampled_emb))
+
+    # Mask accidental hits where a sampled negative equals the true target
+    accidental_hits = keras.ops.equal(
+        keras.ops.expand_dims(sampled_ids, axis=0),
+        keras.ops.expand_dims(targets, axis=1),
+    )
+    sampled_logits = keras.ops.where(accidental_hits, -1e9, sampled_logits)
 
     # True item is always at position 0  → label is always 0
     all_logits = keras.ops.concatenate([true_logits, sampled_logits], axis=1)
@@ -144,7 +151,6 @@ def build_model(
             if self.position_embedding is not None:
                 embeddings += self.position_embedding(embeddings)
 
-            embeddings = self.final_norm(embeddings)
             embeddings = self.embeddings_dropout(embeddings, training=training)
 
             if attention_mask is None:

@@ -27,10 +27,15 @@ def filter_reviews(jsonl_path: str | Path, min_interactions: int) -> pd.DataFram
             if not line:
                 continue
             obj = json.loads(line)
+            ts = int(obj["timestamp"])
+            # Amazon Reviews 2023 stores timestamps in Unix milliseconds (~1.7e12),
+            # which overflows int32 in parse_tfrecord_fn. Normalise to Unix seconds.
+            if ts > 10**11:
+                ts //= 1000
             rows.append({
                 "user_id": str(obj["user_id"]),
                 "parent_asin": str(obj["parent_asin"]),
-                "timestamp": int(obj["timestamp"]),
+                "timestamp": ts,
             })
     df = pd.DataFrame(rows, columns=["user_id", "parent_asin", "timestamp"])
     df = df.astype({"user_id": object, "parent_asin": object, "timestamp": "int64"})

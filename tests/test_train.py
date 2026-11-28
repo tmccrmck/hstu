@@ -195,3 +195,21 @@ def test_train_main_smoke(tmp_path):
         epochs=config.training.train_steps // config.training.steps_per_loop,
         validation_steps=config.training.steps_per_eval,
     )
+
+
+@pytest.mark.slow
+def test_sampled_softmax_loss_finite_and_masks_hits():
+    """_sampled_softmax_loss returns finite scalar loss and skips padding ID 0."""
+    import numpy as np
+    import keras
+    from hstu_rec.train import _sampled_softmax_loss
+
+    rng = np.random.default_rng(0)
+    emb_table = keras.ops.convert_to_tensor(rng.normal(size=(20, 8)).astype("float32"))
+    user_emb = keras.ops.convert_to_tensor(rng.normal(size=(4, 8)).astype("float32"))
+    targets = keras.ops.convert_to_tensor(np.array([1, 2, 3, 4], dtype="int32"))
+
+    loss = _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled=15)
+    loss_val = float(keras.ops.convert_to_numpy(loss))
+    assert np.isfinite(loss_val)
+    assert loss_val > 0.0

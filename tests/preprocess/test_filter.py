@@ -84,3 +84,21 @@ def test_filter_reviews_column_types(dense_jsonl):
     assert df["user_id"].dtype == object   # str
     assert df["parent_asin"].dtype == object  # str
     assert pd.api.types.is_integer_dtype(df["timestamp"])
+
+
+def test_filter_reviews_normalises_millisecond_timestamps(tmp_path):
+    """Amazon Reviews 2023 millisecond timestamps are normalised to Unix seconds."""
+    rows = []
+    for u in range(5):
+        for i in range(5):
+            rows.append({
+                "user_id": f"u{u}",
+                "parent_asin": f"item{i}",
+                "timestamp": 1_700_000_000_000 + i * 1000,
+            })
+    path = tmp_path / "ms_reviews.jsonl"
+    _write_jsonl(path, rows)
+    df = filter_reviews(str(path), min_interactions=5)
+    assert df["timestamp"].min() == 1_700_000_000
+    assert df["timestamp"].max() == 1_700_000_004
+    assert df["timestamp"].max() < 2**31 - 1
