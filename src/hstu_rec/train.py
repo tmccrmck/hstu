@@ -319,6 +319,8 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
 
     os.makedirs(config.training.model_dir, exist_ok=True)
 
+    weights_path = os.path.join(config.training.model_dir, "model.weights.h5")
+
     model.fit(
         train_ds,
         validation_data=val_ds,
@@ -327,11 +329,12 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         validation_steps=config.training.steps_per_eval,
         callbacks=[
             keras.callbacks.ModelCheckpoint(
-                filepath=os.path.join(config.training.model_dir, "model.keras"),
+                filepath=weights_path,
                 save_best_only=True,
+                save_weights_only=True,
                 monitor="val_ndcg_at_10",
                 mode="max",
             ),
         ],
     )
-    print(f"Training complete. Model saved to {config.training.model_dir}/model.keras")
+    print(f"Training complete. Weights saved to {weights_path}")
