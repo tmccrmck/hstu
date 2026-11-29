@@ -95,6 +95,7 @@ def main(
         title_embeddings=title_embeddings,
         use_spatial_bias=config.model.use_spatial_bias,
         use_periodic_time=config.model.use_periodic_time,
+        use_candidate_distance_bias=config.model.use_candidate_distance_bias,
     )
 
     # Build weights by running a single dummy forward pass, then load checkpoint.

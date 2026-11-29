@@ -335,6 +335,7 @@ def test_build_model_with_spatial_bias_and_periodic_time():
         use_timestamps=True,
         use_periodic_time=True,
         use_spatial_bias=True,
+        use_candidate_distance_bias=True,
         item_metadata=meta,
     )
     inputs = {

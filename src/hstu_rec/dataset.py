@@ -31,6 +31,7 @@ class ModelConfig:
     use_title_embeddings: bool = False
     use_spatial_bias: bool = False
     use_periodic_time: bool = False
+    use_candidate_distance_bias: bool = False
 
 
 @dataclasses.dataclass

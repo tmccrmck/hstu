@@ -172,6 +172,33 @@ def _geo_cell(lat, lon, grid_deg: float = 0.01) -> str:
         return ""
 
 
+_MISC_KEYS = (
+    "Atmosphere",
+    "Popular for",
+    "Offerings",
+    "Highlights",
+    "Crowd",
+    "Dining options",
+)
+
+
+def _format_misc_tags(misc, max_tags: int = 8) -> str:
+    """Extract concise vibe/occasion tags from Google Maps MISC dict."""
+    if not isinstance(misc, dict):
+        return ""
+    tags: list[str] = []
+    for key in _MISC_KEYS:
+        vals = misc.get(key)
+        if isinstance(vals, list):
+            for v in vals:
+                s = str(v).strip()
+                if s and s not in tags:
+                    tags.append(s)
+                    if len(tags) >= max_tags:
+                        return ", ".join(tags)
+    return ", ".join(tags)
+
+
 def write_google_maps_metadata(
     meta_json_path: str | Path,
     output_dir: str | Path,
@@ -210,8 +237,23 @@ def write_google_maps_metadata(
             name = str(obj.get("name") or "").strip()
             desc = str(obj.get("description") or "").strip()
             cat_str = ", ".join(cats[:3])
+            meta_bits = []
+            avg_r = obj.get("avg_rating")
+            if avg_r is not None:
+                try:
+                    meta_bits.append(f"{float(avg_r):.1f} stars")
+                except (TypeError, ValueError):
+                    pass
+            if price_bucket > 0:
+                meta_bits.append("$" * price_bucket)
+            misc_str = _format_misc_tags(obj.get("MISC"))
+
             parts = [p for p in (name, cat_str) if p]
             rich_title = " — ".join(parts)
+            if meta_bits:
+                rich_title = f"{rich_title} ({', '.join(meta_bits)})" if rich_title else ", ".join(meta_bits)
+            if misc_str:
+                rich_title = f"{rich_title}. {misc_str}" if rich_title else misc_str
             if desc:
                 rich_title = f"{rich_title}. {desc}" if rich_title else desc
 

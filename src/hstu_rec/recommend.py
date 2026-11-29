@@ -124,6 +124,7 @@ def main(
         title_embeddings=title_embeddings,
         use_spatial_bias=config.model.use_spatial_bias,
         use_periodic_time=config.model.use_periodic_time,
+        use_candidate_distance_bias=config.model.use_candidate_distance_bias,
     )
 
     dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}

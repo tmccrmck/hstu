@@ -65,6 +65,8 @@ def test_load_google_maps_reviews_and_metadata(tmp_path):
             "latitude": 38.892,
             "longitude": -77.019,
             "price": "$$",
+            "avg_rating": 4.5,
+            "MISC": {"Atmosphere": ["Casual"], "Popular for": ["Lunch"]},
         },
         {
             "gmap_id": "0xabc:1",
@@ -88,7 +90,10 @@ def test_load_google_maps_reviews_and_metadata(tmp_path):
     assert meta["brand_ids"][1] != meta["brand_ids"][2]
 
     titles = pd.read_parquet(out_dir / "item_titles.parquet")
-    assert any("Cascade Cafe" in t and "National Gallery" in t for t in titles["title"])
+    assert any(
+        "Cascade Cafe" in t and "4.5 stars" in t and "Casual" in t and "National Gallery" in t
+        for t in titles["title"]
+    )
 
 
 def test_gmaps_dc_config_loads():
