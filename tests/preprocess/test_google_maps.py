@@ -6,9 +6,12 @@ import pandas as pd
 
 from hstu_rec.dataset import load_config
 from hstu_rec.preprocess.google_maps import (
+    US_STATES,
     _geo_cell,
     _parse_gmaps_price,
+    load_google_maps_arrays,
     load_google_maps_reviews,
+    resolve_google_maps_urls,
     write_google_maps_metadata,
 )
 from hstu_rec.preprocess.metadata import load_item_metadata
@@ -115,3 +118,40 @@ def test_gmaps_ny_config_loads():
     assert cfg.model.use_spatial_bias is True
     assert cfg.model.use_periodic_time is True
     assert cfg.model.use_title_embeddings is True
+
+
+def test_resolve_google_maps_urls_all_51_states():
+    rev_urls, meta_urls = resolve_google_maps_urls(["ALL"])
+    assert len(US_STATES) == 51
+    assert len(rev_urls) == 51
+    assert len(meta_urls) == 51
+    assert any("review-New_York_10.json.gz" in u for u in rev_urls)
+    assert any("meta-California.json.gz" in u for u in meta_urls)
+
+
+def test_multistate_arrays_and_configs_load(tmp_path):
+    # Two separate state files merged in a single streaming pass
+    s1 = tmp_path / "state1.json"
+    s2 = tmp_path / "state2.json"
+    rows1 = [
+        {"user_id": f"u{u}", "gmap_id": f"0x1:{p}", "time": 1_551_000_000_000 + p * 1000, "rating": 5}
+        for u in range(5) for p in range(3)
+    ]
+    rows2 = [
+        {"user_id": f"u{u}", "gmap_id": f"0x2:{p}", "time": 1_551_000_010_000 + p * 1000, "rating": 4}
+        for u in range(5) for p in range(2)
+    ]
+    s1.write_text("\n".join(json.dumps(r) for r in rows1) + "\n")
+    s2.write_text("\n".join(json.dumps(r) for r in rows2) + "\n")
+
+    # Each user has 3 + 2 = 5 interactions across the 2 states → all survive 5-core
+    u_np, g_np, t_np, r_np, gid_list = load_google_maps_arrays([s1, s2], min_interactions=5)
+    assert len(u_np) == 25
+    assert len(gid_list) == 5
+
+    root = Path(__file__).parent.parent.parent / "configs"
+    us_cfg = load_config(root / "gmaps_us.yaml")
+    ne_cfg = load_config(root / "gmaps_northeast.yaml")
+    assert us_cfg.dataset.states == ["ALL"]
+    assert us_cfg.dataset.num_train_shards == 64
+    assert len(ne_cfg.dataset.states) == 6

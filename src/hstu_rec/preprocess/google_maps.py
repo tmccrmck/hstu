@@ -28,6 +28,40 @@ import pandas as pd
 import requests
 from tqdm import tqdm
 
+GMAPS_BASE_URL = "https://mcauleylab.ucsd.edu/public_datasets/gdrive/googlelocal"
+
+# All 50 US states + District of Columbia (matches UCSD Google Local filenames)
+US_STATES: tuple[str, ...] = (
+    "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado",
+    "Connecticut", "Delaware", "District_of_Columbia", "Florida", "Georgia",
+    "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky",
+    "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan", "Minnesota",
+    "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New_Hampshire",
+    "New_Jersey", "New_Mexico", "New_York", "North_Carolina", "North_Dakota",
+    "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Rhode_Island",
+    "South_Carolina", "South_Dakota", "Tennessee", "Texas", "Utah", "Vermont",
+    "Virginia", "Washington", "West_Virginia", "Wisconsin", "Wyoming",
+)
+
+
+def resolve_google_maps_urls(
+    states: list[str] | None,
+    review_url: str = "",
+    meta_url: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Resolve Google Maps review & metadata URLs from ``states`` or explicit URLs.
+
+    Pass ``states=["ALL"]`` to expand to all 51 US states + DC.
+    """
+    if states:
+        expanded = list(US_STATES) if (len(states) == 1 and states[0].upper() == "ALL") else list(states)
+        review_urls = [f"{GMAPS_BASE_URL}/review-{s}_10.json.gz" for s in expanded]
+        meta_urls = [f"{GMAPS_BASE_URL}/meta-{s}.json.gz" for s in expanded]
+        return review_urls, meta_urls
+    review_urls = [review_url] if review_url else []
+    meta_urls = [meta_url] if meta_url else []
+    return review_urls, meta_urls
+
 
 def download_gz(url: str, output_dir: str | Path) -> Path:
     """Download a ``.json.gz`` file without decompressing it to disk (cache-skip)."""
@@ -62,21 +96,22 @@ def _open_json_lines(path: Path):
     return open(path, "r", encoding="utf-8")
 
 
-def load_google_maps_reviews(
-    json_path: str | Path,
+def load_google_maps_arrays(
+    json_paths: str | Path | list[str | Path],
     min_interactions: int,
-) -> pd.DataFrame:
-    """Stream a Google Local review ``.json`` / ``.json.gz`` and apply iterative k-core filtering.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    """Stream one or more Google Local ``.json`` / ``.json.gz`` files into compact NumPy arrays.
 
-    Uses compact int32 codes during ingestion so 10M–30M-row states stay under ~2 GB RAM.
+    Avoids ever materialising a Pandas DataFrame of Python strings, keeping 10M–250M
+    reviews in ~17 bytes/row (~4.3 GB for all 51 US states).
 
     Returns:
-        DataFrame with columns ``[user_id, parent_asin, timestamp, rating]``.
+        ``(u_np, g_np, t_np, r_np, gid_list)`` after iterative k-core filtering.
     """
-    path = Path(json_path)
+    paths = [Path(json_paths)] if isinstance(json_paths, (str, Path)) else [Path(p) for p in json_paths]
     uid_map: dict[str, int] = {}
     gid_map: dict[str, int] = {}
-    uid_list: list[str] = []
+    n_users = 0
     gid_list: list[str] = []
 
     u_arr = array.array("i")
@@ -84,40 +119,41 @@ def load_google_maps_reviews(
     t_arr = array.array("q")
     r_arr = array.array("b")
 
-    with _open_json_lines(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            uid = obj.get("user_id")
-            gid = obj.get("gmap_id")
-            ts_raw = obj.get("time")
-            if not uid or not gid or ts_raw is None:
-                continue
-            uid_s = str(uid)
-            gid_s = str(gid)
-            u_code = uid_map.get(uid_s)
-            if u_code is None:
-                u_code = len(uid_list)
-                uid_map[uid_s] = u_code
-                uid_list.append(uid_s)
-            g_code = gid_map.get(gid_s)
-            if g_code is None:
-                g_code = len(gid_list)
-                gid_map[gid_s] = g_code
-                gid_list.append(gid_s)
+    for path in paths:
+        with _open_json_lines(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                uid = obj.get("user_id")
+                gid = obj.get("gmap_id")
+                ts_raw = obj.get("time")
+                if not uid or not gid or ts_raw is None:
+                    continue
+                uid_s = str(uid)
+                gid_s = str(gid)
+                u_code = uid_map.get(uid_s)
+                if u_code is None:
+                    u_code = n_users
+                    uid_map[uid_s] = u_code
+                    n_users += 1
+                g_code = gid_map.get(gid_s)
+                if g_code is None:
+                    g_code = len(gid_list)
+                    gid_map[gid_s] = g_code
+                    gid_list.append(gid_s)
 
-            ts = int(ts_raw)
-            if ts > 10**11:
-                ts //= 1000
-            raw_rating = obj.get("rating")
-            rating = min(max(int(round(float(raw_rating))), 0), 5) if raw_rating is not None else 0
+                ts = int(ts_raw)
+                if ts > 10**11:
+                    ts //= 1000
+                raw_rating = obj.get("rating")
+                rating = min(max(int(round(float(raw_rating))), 0), 5) if raw_rating is not None else 0
 
-            u_arr.append(u_code)
-            g_arr.append(g_code)
-            t_arr.append(ts)
-            r_arr.append(rating)
+                u_arr.append(u_code)
+                g_arr.append(g_code)
+                t_arr.append(ts)
+                r_arr.append(rating)
 
     u_np = np.frombuffer(u_arr, dtype=np.int32).copy()
     g_np = np.frombuffer(g_arr, dtype=np.int32).copy()
@@ -126,7 +162,6 @@ def load_google_maps_reviews(
     del u_arr, g_arr, t_arr, r_arr, uid_map, gid_map
 
     # Fast NumPy iterative k-core filtering on int32 codes
-    n_users = len(uid_list)
     n_items = len(gid_list)
     while len(u_np) > 0:
         u_counts = np.bincount(u_np, minlength=n_users)
@@ -139,15 +174,22 @@ def load_google_maps_reviews(
         t_np = t_np[keep]
         r_np = r_np[keep]
 
-    uid_arr = np.asarray(uid_list, dtype=object)
+    return u_np, g_np, t_np, r_np, gid_list
+
+
+def load_google_maps_reviews(
+    json_path: str | Path,
+    min_interactions: int,
+) -> pd.DataFrame:
+    """Load a Google Local review file into a filtered DataFrame (convenience wrapper)."""
+    u_np, g_np, t_np, r_np, gid_list = load_google_maps_arrays(json_path, min_interactions)
     gid_arr = np.asarray(gid_list, dtype=object)
-    df = pd.DataFrame({
-        "user_id": uid_arr[u_np],
+    return pd.DataFrame({
+        "user_id": u_np.astype(str).astype(object),
         "parent_asin": gid_arr[g_np],
         "timestamp": t_np,
         "rating": r_np.astype(np.int64),
     })
-    return df
 
 
 def _parse_gmaps_price(raw) -> int:
@@ -244,64 +286,74 @@ def _build_geo_neighbors(
 
 
 def write_google_maps_metadata(
-    meta_json_path: str | Path,
+    meta_json_paths: str | Path | list[str | Path],
     output_dir: str | Path,
     grid_deg: float = 0.01,
-    max_cells: int = 4096,
+    max_cells: int = 65536,
 ) -> dict[str, int]:
-    """Build ``item_metadata.npz`` (including lat/lon) and ``item_titles.parquet``."""
+    """Build ``item_metadata.npz`` (including lat/lon + KD-tree neighbors) and ``item_titles.parquet``."""
+    paths = (
+        [Path(meta_json_paths)]
+        if isinstance(meta_json_paths, (str, Path))
+        else [Path(p) for p in meta_json_paths]
+    )
     out = Path(output_dir)
     item_df = pd.read_parquet(out / "item_map.parquet")
     gid_to_id = dict(zip(item_df["parent_asin"], item_df["item_id"]))
     vocab_size = int((out / "vocab_size.txt").read_text().strip())
 
     raw_records: dict[int, tuple[str, str, str, int, float, float]] = {}
-    with _open_json_lines(Path(meta_json_path)) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            gid = obj.get("gmap_id")
-            if gid not in gid_to_id:
-                continue
-            item_id = int(gid_to_id[gid])
-            cats = obj.get("category") or []
-            if isinstance(cats, str):
-                cats = [cats]
-            cats = [str(c).strip() for c in cats if c]
-            primary_cat = cats[0] if cats else ""
-            raw_lat = obj.get("latitude")
-            raw_lon = obj.get("longitude")
-            lat_f = float(raw_lat) if raw_lat is not None else 0.0
-            lon_f = float(raw_lon) if raw_lon is not None else 0.0
-            cell = _geo_cell(raw_lat, raw_lon, grid_deg=grid_deg)
-            price_bucket = _parse_gmaps_price(obj.get("price"))
+    for meta_path in paths:
+        with _open_json_lines(meta_path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                gid = obj.get("gmap_id")
+                if gid not in gid_to_id:
+                    continue
+                item_id = int(gid_to_id[gid])
+                cats = obj.get("category") or []
+                if isinstance(cats, str):
+                    cats = [cats]
+                cats = [str(c).strip() for c in cats if c]
+                primary_cat = cats[0] if cats else ""
+                raw_lat = obj.get("latitude")
+                raw_lon = obj.get("longitude")
+                lat_f = float(raw_lat) if raw_lat is not None else 0.0
+                lon_f = float(raw_lon) if raw_lon is not None else 0.0
+                cell = _geo_cell(raw_lat, raw_lon, grid_deg=grid_deg)
+                price_bucket = _parse_gmaps_price(obj.get("price"))
 
-            name = str(obj.get("name") or "").strip()
-            desc = str(obj.get("description") or "").strip()
-            cat_str = ", ".join(cats[:3])
-            meta_bits = []
-            avg_r = obj.get("avg_rating")
-            if avg_r is not None:
-                try:
-                    meta_bits.append(f"{float(avg_r):.1f} stars")
-                except (TypeError, ValueError):
-                    pass
-            if price_bucket > 0:
-                meta_bits.append("$" * price_bucket)
-            misc_str = _format_misc_tags(obj.get("MISC"))
+                name = str(obj.get("name") or "").strip()
+                desc = str(obj.get("description") or "").strip()
+                cat_str = ", ".join(cats[:3])
+                meta_bits = []
+                avg_r = obj.get("avg_rating")
+                if avg_r is not None:
+                    try:
+                        meta_bits.append(f"{float(avg_r):.1f} stars")
+                    except (TypeError, ValueError):
+                        pass
+                if price_bucket > 0:
+                    meta_bits.append("$" * price_bucket)
+                misc_str = _format_misc_tags(obj.get("MISC"))
 
-            parts = [p for p in (name, cat_str) if p]
-            rich_title = " — ".join(parts)
-            if meta_bits:
-                rich_title = f"{rich_title} ({', '.join(meta_bits)})" if rich_title else ", ".join(meta_bits)
-            if misc_str:
-                rich_title = f"{rich_title}. {misc_str}" if rich_title else misc_str
-            if desc:
-                rich_title = f"{rich_title}. {desc}" if rich_title else desc
+                parts = [p for p in (name, cat_str) if p]
+                rich_title = " — ".join(parts)
+                if meta_bits:
+                    rich_title = (
+                        f"{rich_title} ({', '.join(meta_bits)})"
+                        if rich_title
+                        else ", ".join(meta_bits)
+                    )
+                if misc_str:
+                    rich_title = f"{rich_title}. {misc_str}" if rich_title else misc_str
+                if desc:
+                    rich_title = f"{rich_title}. {desc}" if rich_title else desc
 
-            raw_records[item_id] = (primary_cat, cell, rich_title, price_bucket, lat_f, lon_f)
+                raw_records[item_id] = (primary_cat, cell, rich_title, price_bucket, lat_f, lon_f)
 
     cat_counts: dict[str, int] = {}
     cell_counts: dict[str, int] = {}

@@ -1,0 +1,282 @@
+"""HSTURecommender model assembly and compilation."""
+from __future__ import annotations
+
+import keras
+from recml.layers.keras.hstu import RelativeBucketedTimeAndPositionBasedBias
+
+from hstu_rec.layers import (
+    CandidateDistanceBias,
+    ItemMetadataEncoder,
+    LastNonPaddingToken,
+    RelativeSpatialDistanceBias,
+    TimestampHSTU,
+)
+from hstu_rec.losses import l2_normalize, sampled_softmax_loss
+from hstu_rec.metrics import HRAtK, NDCGAtK
+
+
+class HSTURecommender(keras.Model):
+    """Spatio-temporal HSTU recommender with all-position sampled softmax and NDCG@10/HR@10."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        max_sequence_length: int,
+        model_dim: int,
+        num_heads: int,
+        num_layers: int,
+        dropout: float,
+        num_sampled: int = 10000,
+        use_timestamps: bool = False,
+        use_in_batch_negatives: bool = False,
+        item_probs=None,
+        item_metadata: dict | None = None,
+        use_ratings: bool = False,
+        title_embeddings=None,
+        use_spatial_bias: bool = False,
+        use_periodic_time: bool = False,
+        use_candidate_distance_bias: bool = False,
+        num_geo_negatives: int = 0,
+        **kwargs,
+    ):
+        super().__init__(name="hstu_rec", **kwargs)
+        self._vocab_size = vocab_size
+        self._vocab_size_with_pad = vocab_size + 1
+        self._model_dim = model_dim
+        self._num_sampled = num_sampled
+        self._use_in_batch_negatives = use_in_batch_negatives
+        self._num_geo_negatives = num_geo_negatives
+
+        self._probs_tensor = (
+            keras.ops.convert_to_tensor(item_probs, dtype="float32")
+            if item_probs is not None
+            else None
+        )
+        self._geo_neighbors_tensor = (
+            keras.ops.convert_to_tensor(item_metadata["geo_neighbors"], dtype="int32")
+            if (
+                item_metadata is not None
+                and "geo_neighbors" in item_metadata
+                and num_geo_negatives > 0
+            )
+            else None
+        )
+
+        self.meta_encoder = (
+            ItemMetadataEncoder(item_metadata, title_embeddings, model_dim, name="item_metadata")
+            if (item_metadata is not None or title_embeddings is not None)
+            else None
+        )
+        self.rating_embedding = (
+            keras.layers.Embedding(6, model_dim, name="rating_embedding")
+            if use_ratings
+            else None
+        )
+        self.hour_embedding = (
+            keras.layers.Embedding(24, model_dim, name="hour_embedding")
+            if use_periodic_time
+            else None
+        )
+        self.dow_embedding = (
+            keras.layers.Embedding(7, model_dim, name="dow_embedding")
+            if use_periodic_time
+            else None
+        )
+
+        has_coords = (
+            item_metadata is not None
+            and "latitudes" in item_metadata
+            and "longitudes" in item_metadata
+        )
+        self.spatial_bias = (
+            RelativeSpatialDistanceBias(
+                item_metadata["latitudes"], item_metadata["longitudes"], name="spatial_bias"
+            )
+            if (use_spatial_bias and has_coords)
+            else None
+        )
+        self.cand_dist_bias = (
+            CandidateDistanceBias(
+                item_metadata["latitudes"], item_metadata["longitudes"], name="cand_dist_bias"
+            )
+            if (use_candidate_distance_bias and has_coords)
+            else None
+        )
+        self.time_bias = (
+            RelativeBucketedTimeAndPositionBasedBias(name="time_bias")
+            if use_timestamps
+            else None
+        )
+
+        self.hstu = TimestampHSTU(
+            meta_encoder=self.meta_encoder,
+            vocab_size=self._vocab_size_with_pad,
+            max_positions=max_sequence_length,
+            model_dim=model_dim,
+            num_heads=num_heads,
+            num_layers=num_layers,
+            dropout=dropout,
+            add_head=False,
+            name="hstu",
+        )
+        self.last_token = LastNonPaddingToken(name="last_token")
+        self._seed_generator = keras.random.SeedGenerator()
+        self._loss_tracker = keras.metrics.Mean(name="loss")
+        self._ndcg_metric = NDCGAtK(k=10)
+        self._hr_metric = HRAtK(k=10)
+
+    @property
+    def embedding_table(self):
+        return self.hstu.item_embedding.embeddings
+
+    def embed_items(self, item_ids):
+        emb = keras.ops.take(self.embedding_table, item_ids, axis=0)
+        if self.meta_encoder is not None:
+            emb = emb + self.meta_encoder(item_ids)
+        return emb
+
+    def full_embedding_table(self):
+        table = self.embedding_table
+        if self.meta_encoder is not None:
+            table = table + self.meta_encoder.full_table()
+        return table
+
+    def call(self, inputs, training=False):
+        input_ids = inputs["input_ids"]
+        padding_mask = keras.ops.cast(input_ids, "bool")
+
+        attention_bias = None
+        if self.time_bias is not None:
+            timestamps = keras.ops.cast(inputs["timestamps"], "int32")
+            attention_bias = self.time_bias(timestamps)
+        if self.spatial_bias is not None:
+            sp_bias = self.spatial_bias(input_ids)
+            attention_bias = sp_bias if attention_bias is None else attention_bias + sp_bias
+
+        action_embeddings = None
+        mask_f = keras.ops.cast(keras.ops.expand_dims(padding_mask, -1), "float32")
+        if self.rating_embedding is not None:
+            ratings = keras.ops.cast(inputs["ratings"], "int32")
+            action_embeddings = self.rating_embedding(ratings) * mask_f
+        if self.hour_embedding is not None:
+            ts = keras.ops.cast(inputs["timestamps"], "int32")
+            hours = keras.ops.mod(keras.ops.floor_divide(ts, 3600), 24)
+            dows = keras.ops.mod(keras.ops.floor_divide(ts, 86400) + 4, 7)
+            periodic = (self.hour_embedding(hours) + self.dow_embedding(dows)) * mask_f
+            action_embeddings = (
+                periodic if action_embeddings is None else action_embeddings + periodic
+            )
+
+        seq_out = self.hstu(
+            input_ids,
+            padding_mask=padding_mask,
+            attention_bias=attention_bias,
+            action_embeddings=action_embeddings,
+            training=training,
+        )
+        if training:
+            return l2_normalize(seq_out)
+
+        user_emb = l2_normalize(self.last_token(seq_out, input_ids))
+        norm_table = l2_normalize(self.full_embedding_table())
+        logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
+        if self.cand_dist_bias is not None:
+            logits = logits + self.cand_dist_bias(input_ids)
+        batch_size = keras.ops.shape(logits)[0]
+        pad_col = keras.ops.full((batch_size, 1), -1e9, dtype=logits.dtype)
+        return keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
+
+    def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
+        if training:
+            loss = sampled_softmax_loss(
+                self.embedding_table,
+                y_pred,
+                y,
+                self._num_sampled,
+                seed=self._seed_generator,
+                embed_fn=self.embed_items if self.meta_encoder is not None else None,
+                vocab_size=self._vocab_size_with_pad,
+                use_in_batch_negatives=self._use_in_batch_negatives,
+                item_probs=self._probs_tensor,
+                anchor_ids=x["input_ids"] if (x is not None and "input_ids" in x) else None,
+                cand_dist_bias=self.cand_dist_bias,
+                geo_neighbors=self._geo_neighbors_tensor,
+                num_geo_negatives=self._num_geo_negatives,
+            )
+        else:
+            loss = keras.ops.mean(
+                keras.losses.sparse_categorical_crossentropy(y, y_pred, from_logits=True)
+            )
+        self._loss_tracker.update_state(loss)
+        return loss
+
+    def compute_metrics(self, x, y, y_pred, sample_weight=None):
+        if len(y_pred.shape) == 2 and y_pred.shape[-1] == self._vocab_size_with_pad:
+            self._ndcg_metric.update_state(y, y_pred, sample_weight)
+            self._hr_metric.update_state(y, y_pred, sample_weight)
+        return {m.name: m.result() for m in self.metrics}
+
+    @property
+    def metrics(self):
+        return [self._loss_tracker, self._ndcg_metric, self._hr_metric]
+
+
+def build_model(
+    vocab_size: int,
+    max_sequence_length: int,
+    model_dim: int,
+    num_heads: int,
+    num_layers: int,
+    dropout: float,
+    learning_rate: float,
+    num_sampled: int = 10000,
+    use_timestamps: bool = False,
+    train_steps: int | None = None,
+    use_in_batch_negatives: bool = False,
+    item_probs=None,
+    item_metadata: dict | None = None,
+    use_ratings: bool = False,
+    title_embeddings=None,
+    use_spatial_bias: bool = False,
+    use_periodic_time: bool = False,
+    use_candidate_distance_bias: bool = False,
+    num_geo_negatives: int = 0,
+) -> HSTURecommender:
+    """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
+    if train_steps is not None and train_steps > 0:
+        warmup_steps = max(1, int(0.05 * train_steps))
+        lr_schedule: float | keras.optimizers.schedules.LearningRateSchedule = (
+            keras.optimizers.schedules.CosineDecay(
+                initial_learning_rate=0.0,
+                decay_steps=train_steps,
+                alpha=0.1,
+                warmup_target=learning_rate,
+                warmup_steps=warmup_steps,
+            )
+        )
+    else:
+        lr_schedule = learning_rate
+
+    model = HSTURecommender(
+        vocab_size=vocab_size,
+        max_sequence_length=max_sequence_length,
+        model_dim=model_dim,
+        num_heads=num_heads,
+        num_layers=num_layers,
+        dropout=dropout,
+        num_sampled=num_sampled,
+        use_timestamps=use_timestamps,
+        use_in_batch_negatives=use_in_batch_negatives,
+        item_probs=item_probs,
+        item_metadata=item_metadata,
+        use_ratings=use_ratings,
+        title_embeddings=title_embeddings,
+        use_spatial_bias=use_spatial_bias,
+        use_periodic_time=use_periodic_time,
+        use_candidate_distance_bias=use_candidate_distance_bias,
+        num_geo_negatives=num_geo_negatives,
+    )
+    model.compile(
+        optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2)
+    )
+    return model

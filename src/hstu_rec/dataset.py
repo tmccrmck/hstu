@@ -10,10 +10,13 @@ import yaml
 @dataclasses.dataclass
 class DatasetConfig:
     name: str
-    review_url: str
-    min_interactions: int
+    review_url: str = ""
+    min_interactions: int = 5
     meta_url: str | None = None
     format: str = "amazon_2023"
+    states: list[str] | None = None
+    num_train_shards: int = 1
+    max_geo_cells: int = 65536
 
 
 @dataclasses.dataclass
@@ -124,13 +127,17 @@ def parse_tfrecord_fn(max_sequence_length: int, is_training: bool = False) -> Ca
 def make_data_factory(config: Config, data_dir: str, split: str) -> TFRecordDataFactory:
     """Construct a TFRecordDataFactory for the given split.
 
-    Args:
-        config: Loaded Config object.
-        data_dir: Directory containing train/val/test.tfrecord files.
-        split: One of "train", "val", or "test".
+    Automatically matches sharded ``train-*.tfrecord`` files when present.
     """
+    base = Path(data_dir)
+    if split == "train" and (
+        config.dataset.num_train_shards > 1 or any(base.glob("train-*.tfrecord"))
+    ):
+        path = f"{data_dir}/train-*.tfrecord"
+    else:
+        path = f"{data_dir}/{split}.tfrecord"
     return TFRecordDataFactory(
-        path=f"{data_dir}/{split}.tfrecord",
+        path=path,
         batch_size=config.training.batch_size,
         max_sequence_length=config.model.max_sequence_length,
         is_training=(split == "train"),

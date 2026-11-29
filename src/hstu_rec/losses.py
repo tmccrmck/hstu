@@ -1,0 +1,147 @@
+"""Backend-agnostic Keras 3 losses for all-position causal HSTU training."""
+from __future__ import annotations
+
+import keras
+
+
+def l2_normalize(x, eps: float = 1e-6):
+    """L2-normalise along the last dimension."""
+    norm = keras.ops.sqrt(keras.ops.sum(keras.ops.square(x), axis=-1, keepdims=True) + eps)
+    return x / norm
+
+
+def sampled_softmax_loss(
+    emb_table,
+    user_emb,
+    targets,
+    num_sampled: int,
+    seed=None,
+    temperature: float = 0.05,
+    embed_fn=None,
+    vocab_size: int | None = None,
+    use_in_batch_negatives: bool = False,
+    item_probs=None,
+    anchor_ids=None,
+    cand_dist_bias=None,
+    geo_neighbors=None,
+    num_geo_negatives: int = 0,
+):
+    """Sampled softmax loss with L2-normalised cosine similarity.
+
+    Supports both single-position ``(batch, model_dim)`` / ``(batch,)`` and
+    all-position causal ``(batch, seq_len, model_dim)`` / ``(batch, seq_len)``.
+    Positions where ``targets == 0`` (padding) are masked out of the loss.
+
+    Optionally augments uniform negatives with:
+      - Log-Q popularity-corrected in-batch negatives (``use_in_batch_negatives``)
+      - Precomputed KD-tree hard geo-local negatives (``geo_neighbors``, ``num_geo_negatives``)
+      - Last-place + causal user-centroid Haversine logit bias (``cand_dist_bias``)
+    """
+    if vocab_size is None:
+        vocab_size = keras.ops.shape(emb_table)[0]
+    model_dim = keras.ops.shape(user_emb)[-1]
+
+    def _lookup(ids):
+        if embed_fn is not None:
+            return embed_fn(ids)
+        return keras.ops.take(emb_table, ids, axis=0)
+
+    # Flatten leading dims (batch,) or (batch, seq_len) → (N,)
+    flat_user = keras.ops.reshape(user_emb, (-1, model_dim))
+    flat_targets = keras.ops.reshape(targets, (-1,))
+    n_pos = keras.ops.shape(flat_targets)[0]
+
+    # Sample negatives uniformly from real item IDs 1..vocab_size-1 (skip padding 0)
+    sampled_ids = keras.random.randint(
+        shape=(num_sampled,), minval=1, maxval=vocab_size, dtype="int32", seed=seed
+    )
+
+    # True item logits: cosine(user_emb[i], item_emb[targets[i]]) / tau → (N, 1)
+    true_emb = l2_normalize(_lookup(flat_targets))
+    true_logits = keras.ops.sum(flat_user * true_emb, axis=-1, keepdims=True) / temperature
+
+    # Uniformly-sampled negative logits: (N, num_sampled)
+    sampled_emb = l2_normalize(_lookup(sampled_ids))
+    neg_ids = sampled_ids
+    neg_logits = keras.ops.matmul(flat_user, keras.ops.transpose(sampled_emb)) / temperature
+
+    if use_in_batch_negatives:
+        # Take the rightmost target per sequence (static shape (B,), real under k-core)
+        if len(targets.shape) == 2:
+            in_batch_ids = targets[:, -1]
+        else:
+            in_batch_ids = flat_targets
+        in_batch_emb = l2_normalize(_lookup(in_batch_ids))
+        in_batch_logits = (
+            keras.ops.matmul(flat_user, keras.ops.transpose(in_batch_emb)) / temperature
+        )
+        in_batch_pad = keras.ops.expand_dims(keras.ops.equal(in_batch_ids, 0), axis=0)
+        in_batch_logits = keras.ops.where(in_batch_pad, -1e9, in_batch_logits)
+
+        # Log-Q popularity correction relative to uniform prior 1/(V-1)
+        if item_probs is not None:
+            probs = keras.ops.take(item_probs, in_batch_ids, axis=0)
+            num_real = keras.ops.cast(vocab_size - 1, "float32")
+            log_q_correction = keras.ops.log(keras.ops.maximum(probs * num_real, 1e-6))
+            in_batch_logits = in_batch_logits - keras.ops.expand_dims(log_q_correction, axis=0)
+
+        neg_ids = keras.ops.concatenate([sampled_ids, in_batch_ids], axis=0)
+        neg_logits = keras.ops.concatenate([neg_logits, in_batch_logits], axis=1)
+
+    accidental_hits = keras.ops.equal(
+        keras.ops.expand_dims(neg_ids, axis=0),
+        keras.ops.expand_dims(flat_targets, axis=1),
+    )
+
+    flat_anchors = keras.ops.reshape(anchor_ids, (-1,)) if anchor_ids is not None else None
+    clat = clon = cv = None
+    if cand_dist_bias is not None and anchor_ids is not None:
+        if len(anchor_ids.shape) == 2:
+            clat_2d, clon_2d, cv_2d = cand_dist_bias.prefix_centroids(anchor_ids)
+            clat = keras.ops.reshape(clat_2d, (-1,))
+            clon = keras.ops.reshape(clon_2d, (-1,))
+            cv = keras.ops.reshape(cv_2d, (-1,))
+        true_logits = true_logits + cand_dist_bias.score_pairs(
+            flat_anchors, flat_targets, clat=clat, clon=clon, cv=cv
+        )
+        neg_logits = neg_logits + cand_dist_bias.score_matrix(
+            flat_anchors, neg_ids, clat=clat, clon=clon, cv=cv
+        )
+
+    neg_logits = keras.ops.where(accidental_hits, -1e9, neg_logits)
+    logit_parts = [true_logits, neg_logits]
+
+    # Hard geo-local negatives: sample G nearby POIs per position from KD-tree
+    if geo_neighbors is not None and num_geo_negatives > 0 and flat_anchors is not None:
+        k_pool = keras.ops.shape(geo_neighbors)[1]
+        col_idx = keras.random.randint(
+            shape=(n_pos, num_geo_negatives), minval=0, maxval=k_pool, dtype="int32", seed=seed
+        )
+        anchor_nbrs = keras.ops.take(geo_neighbors, flat_anchors, axis=0)  # (N, k_pool)
+        geo_neg_ids = keras.ops.take_along_axis(anchor_nbrs, col_idx, axis=1)  # (N, G)
+        geo_neg_emb = l2_normalize(_lookup(geo_neg_ids))  # (N, G, D)
+        geo_neg_logits = (
+            keras.ops.sum(keras.ops.expand_dims(flat_user, axis=1) * geo_neg_emb, axis=-1)
+            / temperature
+        )
+        if cand_dist_bias is not None:
+            geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
+                flat_anchors, geo_neg_ids, clat=clat, clon=clon, cv=cv
+            )
+        geo_invalid = keras.ops.logical_or(
+            keras.ops.equal(geo_neg_ids, 0),
+            keras.ops.equal(geo_neg_ids, keras.ops.expand_dims(flat_targets, axis=1)),
+        )
+        geo_neg_logits = keras.ops.where(geo_invalid, -1e9, geo_neg_logits)
+        logit_parts.append(geo_neg_logits)
+
+    all_logits = keras.ops.concatenate(logit_parts, axis=1)
+    labels = keras.ops.zeros((n_pos,), dtype="int32")
+
+    per_pos_loss = keras.losses.sparse_categorical_crossentropy(
+        labels, all_logits, from_logits=True
+    )
+    valid_mask = keras.ops.cast(keras.ops.not_equal(flat_targets, 0), per_pos_loss.dtype)
+    return keras.ops.sum(per_pos_loss * valid_mask) / keras.ops.maximum(
+        keras.ops.sum(valid_mask), 1.0
+    )

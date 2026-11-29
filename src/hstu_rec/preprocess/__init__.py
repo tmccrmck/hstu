@@ -64,15 +64,27 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
                     f"(dim={tstats['emb_dim']})"
                 )
     elif fmt == "google_maps":
-        gz_path = _google_maps.download_gz(config.dataset.review_url, output_dir)
-        df = _google_maps.load_google_maps_reviews(
-            gz_path, min_interactions=config.dataset.min_interactions
+        review_urls, meta_urls = _google_maps.resolve_google_maps_urls(
+            states=config.dataset.states,
+            review_url=config.dataset.review_url,
+            meta_url=config.dataset.meta_url,
         )
-        _tfrecords.write_tfrecords(df, config.model.max_sequence_length, output_dir)
+        gz_paths = [_google_maps.download_gz(u, output_dir) for u in review_urls]
+        u_np, g_np, t_np, r_np, gid_list = _google_maps.load_google_maps_arrays(
+            gz_paths, min_interactions=config.dataset.min_interactions
+        )
+        _tfrecords.write_tfrecords_from_arrays(
+            u_np, g_np, t_np, r_np, gid_list,
+            max_seq_len=config.model.max_sequence_length,
+            output_dir=output_dir,
+            num_train_shards=config.dataset.num_train_shards,
+        )
 
-        if config.dataset.meta_url:
-            meta_gz_path = _google_maps.download_gz(config.dataset.meta_url, output_dir)
-            stats = _google_maps.write_google_maps_metadata(meta_gz_path, output_dir)
+        if meta_urls:
+            meta_gz_paths = [_google_maps.download_gz(u, output_dir) for u in meta_urls]
+            stats = _google_maps.write_google_maps_metadata(
+                meta_gz_paths, output_dir, max_cells=config.dataset.max_geo_cells
+            )
             print(
                 f"Google Maps metadata matched {stats['matched']}/{stats['vocab_size']} places "
                 f"({stats['num_categories']} categories, {stats['num_geo_cells']} geo cells)"

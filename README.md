@@ -1,71 +1,83 @@
-# HSTU Recommender
+# HSTU Google Maps POI Recommender
 
-Next-item recommendation using Google's [RecML](https://github.com/AI-Hypercomputer/RecML) HSTU implementation on the [Amazon Reviews 2023](https://amazon-reviews-2023.github.io/) dataset.
+Spatio-temporal next-place (POI) recommender built on Google's [RecML](https://github.com/AI-Hypercomputer/RecML) HSTU architecture (Keras 3 + JAX backend), trained on [UCSD Google Local Data (Google Maps)](https://mcauleylab.ucsd.edu/) from single states up to all 51 US states.
 
-## Quick start
+*(Secondary loaders for Amazon Reviews 2023 and MovieLens-1M/20M are also preserved in `src/hstu_rec/preprocess/`.)*
+
+## Key Features
+- **Spatio-Temporal HSTU (`layers.py`, `model.py`)**:
+  - Pairwise log-bucketed **time-delta** + **Haversine spatial distance** attention biases
+  - **Last-place + causal user home-centroid** Haversine candidate logit biases
+  - **Time-of-day & day-of-week** periodic embeddings + **star-rating** action embeddings
+  - **12-octave continuous Fourier `(lat, lon)`** + category/geo-cell/price + frozen `float16` **MiniLM place description** embeddings (`MISC` atmosphere/occasion tags + ratings + descriptions)
+- **Scalable All-Position Causal Training (`losses.py`)**:
+  - L2-normalised cosine sampled softmax (`tau = 0.05`) over all non-padding sequence positions
+  - **Log-Q popularity-corrected in-batch negatives** + **KD-tree hard geo-local negatives** (64 nearest POIs per venue)
+  - Tied item embeddings (`tie_weights=True`) + streaming `int32` multi-state ingestion + NumPy-native sharded TFRecords (`train-*.tfrecord`)
+
+## Quick Start
 
 ```bash
-# Install dependencies
 uv sync
-
-# Set environment (JAX backend for Keras, RecML on PYTHONPATH)
 source .env
 
-# 1. Preprocess: download, filter, write TFRecords
-uv run preprocess --config configs/video_games.yaml --output data/video_games
+# 1. Preprocess (streaming .json.gz → sharded TFRecords + KD-tree geo neighbors + MiniLM embeddings)
+uv run preprocess --config configs/gmaps_ny.yaml --output data/gmaps_ny
 
 # 2. Train
-uv run train --config configs/video_games.yaml --data data/video_games
+uv run train --config configs/gmaps_ny.yaml --data data/gmaps_ny
 
-# 3. Evaluate on full test split (HR@10 and NDCG@10)
-uv run evaluate --config configs/video_games.yaml --data data/video_games --model runs/video_games/model.weights.h5
+# 3. Full-catalogue evaluation (HR@10 and NDCG@10)
+uv run evaluate --config configs/gmaps_ny.yaml --data data/gmaps_ny --model runs/gmaps_ny/model.weights.h5
 
-# 4. Recommend next items for a history of ASINs
-uv run recommend --config configs/video_games.yaml --data data/video_games --model runs/video_games/model.weights.h5 --items B001234567,B007654321 --top-k 10
-
-# Benchmark throughput (synthetic data, no download required)
-uv run benchmark --config configs/video_games.yaml
+# 4. Query top-K next-place recommendations
+uv run recommend --config configs/gmaps_ny.yaml --data data/gmaps_ny --model runs/gmaps_ny/model.weights.h5 --items <gmap_id1>,<gmap_id2> --top-k 10
 ```
 
-Trained model weights are saved to `runs/video_games/model.weights.h5`, selected by best validation NDCG@10.
+## Google Maps Configs
 
-## Requirements
+| Config | Scope | Notes |
+| --- | --- | --- |
+| [configs/gmaps_dc.yaml](configs/gmaps_dc.yaml) | Washington, DC (`5,465` POIs, `26k` users) | Fast ~6 min smoke/ablation run |
+| [configs/gmaps_ny.yaml](configs/gmaps_ny.yaml) | New York (`158,378` POIs, `631k` users) | Primary single-state benchmark |
+| [configs/gmaps_northeast.yaml](configs/gmaps_northeast.yaml) | 6 Northeast states (`num_train_shards: 16`) | Multi-state stepping stone |
+| [configs/gmaps_us.yaml](configs/gmaps_us.yaml) | All 51 US states (`states: ["ALL"]`, `64` shards) | Nationwide ~2.5M POI config |
 
-- Python 3.12+
-- Local dev: CPU-only JAX (default in `pyproject.toml`)
-- GPU training: swap `jax[cpu]` → `jax[cuda12]` in `pyproject.toml`, then `uv sync`
-
-## Switching datasets
-
-Copy `configs/video_games.yaml` to a new file (e.g. `configs/books.yaml`), update the `review_url` and tune `model` / `training` params. Everything else is config-driven.
-
-## Project layout
+## Project Layout
 
 ```
-configs/          YAML configs per dataset
+configs/          YAML configs (Google Maps DC/NY/Northeast/US + Amazon/MovieLens)
 src/hstu_rec/
-  dataset.py      Config dataclasses, TFRecordDataFactory, parse_tfrecord_fn
-  metrics.py      NDCGAtK Keras metric
-  train.py        LastNonPaddingToken layer, build_model(), train CLI
+  layers.py       LastNonPaddingToken, ItemMetadataEncoder, RelativeSpatialDistanceBias,
+                  CandidateDistanceBias, TimestampHSTU
+  losses.py       l2_normalize, sampled_softmax_loss (log-Q in-batch + hard geo negatives)
+  model.py        HSTURecommender, build_model()
+  metrics.py      Backend-agnostic NDCGAtK and HRAtK Keras metrics
+  dataset.py      Config dataclasses, sharded TFRecordDataFactory, parse_tfrecord_fn
+  train.py        Training CLI
+  evaluate.py     JIT-compiled full-catalogue evaluation CLI
+  recommend.py    Top-K inference CLI
+  benchmark.py    Synthetic GPU throughput benchmark CLI
   preprocess/
-    download.py   Download + decompress review JSONL
-    filter.py     Iterative 5-core filtering
-    tfrecords.py  Write train/val/test TFRecords
-tests/            Fast (default) and slow (@pytest.mark.slow) tests
-vendor/RecML/     RecML git submodule
-docs/             Design specs, implementation plans, architecture notes
+    google_maps.py  Streaming multi-state/51-state loader, MISC enrichment, 3D KD-tree geo neighbors
+    tfrecords.py    NumPy-native sharded TFRecord writer + DataFrame writer
+    metadata.py     Metadata loader + MiniLM title/description embedding encoder
+    download.py     HTTP download + gzip decompression
+    filter.py       Amazon Reviews 2023 loader (secondary)
+    movielens.py    MovieLens-1M / 20M loader (secondary)
+tests/            Fast (default) and slow (@pytest.mark.slow) pytest suites
+vendor/RecML/     Google RecML git submodule
 ```
 
-## Running tests
+## Running Tests
 
 ```bash
-# Fast tests only (default — no TF/JAX required)
+# Fast unit tests (no TF/JAX required)
 uv run pytest
 
-# All tests including TF/Keras/JAX (run on GPU machine)
-uv run pytest -m slow
+# Full suite including TF/Keras/JAX (GPU machine)
+uv run pytest -m ""
 ```
 
-## Architecture
-
-See [docs/architecture.md](docs/architecture.md) for a full description of the model, data pipeline, and scaling notes.
+## Architecture & Scaling
+See [docs/architecture.md](docs/architecture.md) for architecture details and scaling notes.

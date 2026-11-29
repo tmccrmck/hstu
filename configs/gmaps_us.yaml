@@ -1,0 +1,33 @@
+dataset:
+  name: gmaps_us
+  format: google_maps
+  states: ["ALL"]          # All 50 US states + District of Columbia (51 total)
+  min_interactions: 10
+  num_train_shards: 64
+  max_geo_cells: 65536
+
+model:
+  vocab_size: null
+  max_sequence_length: 50
+  model_dim: 256
+  num_heads: 8
+  num_layers: 4
+  dropout: 0.2
+  learning_rate: 0.001
+  use_timestamps: true
+  use_periodic_time: true
+  use_spatial_bias: true
+  use_candidate_distance_bias: true
+  use_item_metadata: true
+  use_ratings: true
+  use_title_embeddings: true
+
+training:
+  batch_size: 128
+  train_steps: 100000
+  steps_per_eval: 250
+  steps_per_loop: 1000
+  model_dir: runs/gmaps_us
+  num_sampled: 2048
+  use_in_batch_negatives: true
+  num_geo_negatives: 16

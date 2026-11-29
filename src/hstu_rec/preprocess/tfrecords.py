@@ -121,3 +121,129 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     item_probs = np.zeros(vocab_size + 1, dtype=np.float32)
     item_probs[1:] = (smoothed / smoothed.sum()).astype(np.float32)
     np.save(out / "item_probs.npy", item_probs)
+
+
+def write_tfrecords_from_arrays(
+    u_np,
+    g_np,
+    t_np,
+    r_np,
+    gid_list: list[str],
+    max_seq_len: int,
+    output_dir: str | Path,
+    num_train_shards: int = 1,
+) -> None:
+    """Memory-efficient NumPy-native TFRecord writer (scales to all 51 US states).
+
+    Sorts compact ``int32``/``int64`` arrays directly via ``np.lexsort`` and writes
+    sharded ``train-*.tfrecord`` (or single ``train.tfrecord`` when ``num_train_shards == 1``)
+    without ever materialising a Pandas DataFrame of string IDs.
+    """
+    import numpy as np
+    import tensorflow as tf  # lazy import
+
+    def _make_eval_example(input_ids, timestamps, ratings, target_id):
+        return tf.train.Example(features=tf.train.Features(feature={
+            "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
+            "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
+            "target_id":  tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
+        }))
+
+    def _make_train_example(input_ids, timestamps, ratings, target_ids):
+        return tf.train.Example(features=tf.train.Features(feature={
+            "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
+            "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
+            "target_ids": tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
+        }))
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    # Remap surviving raw item codes to deterministic sorted 1..vocab_size IDs
+    surviving_codes = np.unique(g_np)
+    surviving_asins = sorted(gid_list[int(c)] for c in surviving_codes)
+    asin_to_new_id = {asin: idx + 1 for idx, asin in enumerate(surviving_asins)}
+    vocab_size = len(surviving_asins)
+
+    code_remap = np.zeros(len(gid_list), dtype=np.int32)
+    for c in surviving_codes:
+        code_remap[int(c)] = asin_to_new_id[gid_list[int(c)]]
+    item_ids_all = code_remap[g_np]
+
+    pd.DataFrame(
+        {"parent_asin": surviving_asins, "item_id": np.arange(1, vocab_size + 1, dtype=np.int32)}
+    ).to_parquet(out / "item_map.parquet", index=False)
+    (out / "vocab_size.txt").write_text(str(vocab_size))
+
+    # Sort by (user_code, timestamp) purely in NumPy
+    order = np.lexsort((t_np, u_np))
+    u_s = u_np[order]
+    i_s = item_ids_all[order]
+    t_s = t_np[order]
+    r_s = r_np[order]
+
+    boundaries = np.flatnonzero(np.diff(u_s)) + 1
+    starts = np.concatenate(([0], boundaries))
+    ends = np.concatenate((boundaries, [len(u_s)]))
+
+    train_counts = np.zeros(vocab_size + 1, dtype=np.float64)
+    if num_train_shards <= 1:
+        train_writers = [tf.io.TFRecordWriter(str(out / "train.tfrecord"))]
+    else:
+        train_writers = [
+            tf.io.TFRecordWriter(str(out / f"train-{s:03d}.tfrecord"))
+            for s in range(num_train_shards)
+        ]
+    val_writer = tf.io.TFRecordWriter(str(out / "val.tfrecord"))
+    test_writer = tf.io.TFRecordWriter(str(out / "test.tfrecord"))
+
+    try:
+        for user_idx, (st, en) in enumerate(zip(starts, ends)):
+            if en - st < 3:
+                continue
+            seq = i_s[st:en].tolist()
+            ts = t_s[st:en].tolist()
+            rat = r_s[st:en].tolist()
+
+            test_writer.write(
+                _make_eval_example(
+                    _pad_left(seq[:-1], max_seq_len),
+                    _pad_left(ts[:-1], max_seq_len),
+                    _pad_left(rat[:-1], max_seq_len),
+                    seq[-1],
+                ).SerializeToString()
+            )
+            val_writer.write(
+                _make_eval_example(
+                    _pad_left(seq[:-2], max_seq_len),
+                    _pad_left(ts[:-2], max_seq_len),
+                    _pad_left(rat[:-2], max_seq_len),
+                    seq[-2],
+                ).SerializeToString()
+            )
+            train_seq = seq[:-2]
+            train_ts = ts[:-2]
+            train_rat = rat[:-2]
+            if len(train_seq) >= 2:
+                for iid in train_seq[1:]:
+                    train_counts[iid] += 1.0
+                train_writers[user_idx % len(train_writers)].write(
+                    _make_train_example(
+                        _pad_left(train_seq[:-1], max_seq_len),
+                        _pad_left(train_ts[:-1], max_seq_len),
+                        _pad_left(train_rat[:-1], max_seq_len),
+                        _pad_left(train_seq[1:], max_seq_len),
+                    ).SerializeToString()
+                )
+    finally:
+        for w in train_writers:
+            w.close()
+        val_writer.close()
+        test_writer.close()
+
+    smoothed = train_counts[1:] + 1.0
+    item_probs = np.zeros(vocab_size + 1, dtype=np.float32)
+    item_probs[1:] = (smoothed / smoothed.sum()).astype(np.float32)
+    np.save(out / "item_probs.npy", item_probs)
