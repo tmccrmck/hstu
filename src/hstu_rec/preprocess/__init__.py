@@ -6,16 +6,18 @@ from hstu_rec.dataset import load_config
 from hstu_rec.preprocess import download as _download
 from hstu_rec.preprocess import filter as _filter
 from hstu_rec.preprocess import metadata as _metadata
+from hstu_rec.preprocess import movielens as _movielens
 from hstu_rec.preprocess import tfrecords as _tfrecords
 
 
 def main(config_path: str | None = None, output_dir: str | None = None) -> None:
     """CLI entry point for the preprocessing stage.
 
-    Downloads, filters, writes TFRecords, and optionally processes item metadata.
+    Supports Amazon Reviews 2023 (``format: amazon_2023``) and MovieLens
+    (``format: movielens_1m`` / ``movielens_20m``).
     """
     if config_path is None or output_dir is None:
-        parser = argparse.ArgumentParser(description="Preprocess Amazon Reviews data")
+        parser = argparse.ArgumentParser(description="Preprocess recommender dataset")
         parser.add_argument("--config", required=True, help="Path to YAML config file")
         parser.add_argument("--output", required=True, help="Output directory for TFRecords")
         args = parser.parse_args()
@@ -23,23 +25,44 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
         output_dir = args.output
 
     config = load_config(config_path)
+    fmt = config.dataset.format
 
-    jsonl_path = _download.download(config.dataset.review_url, output_dir)
-    df = _filter.filter_reviews(str(jsonl_path), config.dataset.min_interactions)
-    _tfrecords.write_tfrecords(df, config.model.max_sequence_length, output_dir)
-
-    if config.dataset.meta_url:
-        meta_path = _download.download(config.dataset.meta_url, output_dir)
-        stats = _metadata.write_item_metadata(meta_path, output_dir)
+    if fmt in {"movielens_1m", "movielens_20m"}:
+        extract_dir = _movielens.download_movielens(config.dataset.review_url, output_dir)
+        df = _movielens.load_movielens_reviews(
+            extract_dir, fmt=fmt, min_interactions=config.dataset.min_interactions
+        )
+        _tfrecords.write_tfrecords(df, config.model.max_sequence_length, output_dir)
+        stats = _movielens.write_movielens_metadata(extract_dir, fmt=fmt, output_dir=output_dir)
         print(
-            f"Metadata matched {stats['matched']}/{stats['vocab_size']} items "
-            f"({stats['num_categories']} categories, {stats['num_brands']} brands)"
+            f"MovieLens metadata matched {stats['matched']}/{stats['vocab_size']} movies "
+            f"({stats['num_categories']} primary genres, {stats['num_brands']} genre combos)"
         )
         if config.model.use_title_embeddings:
             tstats = _metadata.write_title_embeddings(output_dir)
             print(
-                f"Encoded {tstats['encoded']}/{tstats['vocab_size']} item titles "
+                f"Encoded {tstats['encoded']}/{tstats['vocab_size']} movie titles "
                 f"(dim={tstats['emb_dim']})"
             )
+    elif fmt == "amazon_2023":
+        jsonl_path = _download.download(config.dataset.review_url, output_dir)
+        df = _filter.filter_reviews(str(jsonl_path), config.dataset.min_interactions)
+        _tfrecords.write_tfrecords(df, config.model.max_sequence_length, output_dir)
+
+        if config.dataset.meta_url:
+            meta_path = _download.download(config.dataset.meta_url, output_dir)
+            stats = _metadata.write_item_metadata(meta_path, output_dir)
+            print(
+                f"Metadata matched {stats['matched']}/{stats['vocab_size']} items "
+                f"({stats['num_categories']} categories, {stats['num_brands']} brands)"
+            )
+            if config.model.use_title_embeddings:
+                tstats = _metadata.write_title_embeddings(output_dir)
+                print(
+                    f"Encoded {tstats['encoded']}/{tstats['vocab_size']} item titles "
+                    f"(dim={tstats['emb_dim']})"
+                )
+    else:
+        raise ValueError(f"Unsupported dataset format: {fmt}")
 
     print(f"Preprocessing complete. Output written to {output_dir}")

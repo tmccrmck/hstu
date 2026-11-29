@@ -1,0 +1,27 @@
+dataset:
+  name: ml_20m
+  format: movielens_20m
+  review_url: https://files.grouplens.org/datasets/movielens/ml-20m.zip
+  min_interactions: 5
+
+model:
+  vocab_size: null
+  max_sequence_length: 200
+  model_dim: 128
+  num_heads: 4
+  num_layers: 4
+  dropout: 0.3
+  learning_rate: 0.001
+  use_timestamps: true
+  use_item_metadata: true
+  use_ratings: true
+  use_title_embeddings: true
+
+training:
+  batch_size: 128
+  train_steps: 10000
+  steps_per_eval: 250
+  steps_per_loop: 200
+  model_dir: runs/ml_20m
+  num_sampled: 1000
+  use_in_batch_negatives: true

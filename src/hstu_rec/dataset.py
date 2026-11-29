@@ -13,6 +13,7 @@ class DatasetConfig:
     review_url: str
     min_interactions: int
     meta_url: str | None = None
+    format: str = "amazon_2023"
 
 
 @dataclasses.dataclass
