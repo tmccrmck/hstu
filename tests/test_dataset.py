@@ -33,17 +33,17 @@ def test_load_config_model_fields(video_games_config_path):
     assert config.model.model_dim == 64
     assert config.model.num_heads == 4
     assert config.model.num_layers == 4
-    assert config.model.dropout == 0.5
+    assert config.model.dropout == 0.2
     assert config.model.learning_rate == pytest.approx(1e-3)
-    assert config.model.use_timestamps is False
+    assert config.model.use_timestamps is True
 
 
 def test_load_config_training_fields(video_games_config_path):
     config = load_config(video_games_config_path)
     assert config.training.batch_size == 128
-    assert config.training.train_steps == 10000
-    assert config.training.steps_per_eval == 500
-    assert config.training.steps_per_loop == 100
+    assert config.training.train_steps == 25000
+    assert config.training.steps_per_eval == 250
+    assert config.training.steps_per_loop == 250
     assert config.training.model_dir == "runs/video_games"
     assert config.training.num_sampled == 1000
 

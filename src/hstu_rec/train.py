@@ -5,19 +5,30 @@ import os
 from pathlib import Path
 
 
-def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled, seed=None):
-    """Sampled softmax loss using keras.ops (backend-agnostic).
+def _l2_normalize(x, eps: float = 1e-6):
+    """L2-normalise along the last dimension (matches RecML norm_embedding_post_processor)."""
+    import keras
 
-    Samples ``num_sampled`` negatives uniformly at random, then minimises
-    cross-entropy over ``{true_item} ∪ {negatives}`` with the true item
-    always at index 0.  No frequency-correction is applied (uniform sampling).
+    norm = keras.ops.sqrt(keras.ops.sum(keras.ops.square(x), axis=-1, keepdims=True) + eps)
+    return x / norm
+
+
+def _sampled_softmax_loss(
+    emb_table, user_emb, targets, num_sampled, seed=None, temperature: float = 0.05
+):
+    """Sampled softmax loss with L2-normalised cosine similarity (backend-agnostic).
+
+    Samples ``num_sampled`` negatives uniformly at random from real item IDs
+    ``1..vocab_size``, then minimises temperature-scaled cross-entropy over
+    ``{true_item} ∪ {negatives}`` with accidental positive hits masked out.
 
     Args:
         emb_table:   float tensor ``(vocab_size+1, model_dim)``
-        user_emb:    float tensor ``(batch, model_dim)``
+        user_emb:    float tensor ``(batch, model_dim)`` (already L2-normalised)
         targets:     int tensor   ``(batch,)`` — 1-indexed true item IDs
         num_sampled: number of randomly-sampled negatives per step
         seed:        ``keras.random.SeedGenerator`` (required for JAX tracing)
+        temperature: softmax temperature scaling cosine similarities
 
     Returns:
         Scalar mean loss.
@@ -32,13 +43,15 @@ def _sampled_softmax_loss(emb_table, user_emb, targets, num_sampled, seed=None):
         shape=(num_sampled,), minval=1, maxval=vocab_size, dtype="int32", seed=seed
     )
 
-    # True item logits: dot(user_emb[i], emb_table[targets[i]])  → (batch, 1)
-    true_emb = keras.ops.take(emb_table, targets, axis=0)
-    true_logits = keras.ops.sum(user_emb * true_emb, axis=-1, keepdims=True)
+    # True item logits: cosine(user_emb[i], emb_table[targets[i]]) / tau  → (batch, 1)
+    true_emb = _l2_normalize(keras.ops.take(emb_table, targets, axis=0))
+    true_logits = keras.ops.sum(user_emb * true_emb, axis=-1, keepdims=True) / temperature
 
-    # Sampled logits: user_emb @ sampled_emb.T  → (batch, num_sampled)
-    sampled_emb = keras.ops.take(emb_table, sampled_ids, axis=0)
-    sampled_logits = keras.ops.matmul(user_emb, keras.ops.transpose(sampled_emb))
+    # Sampled logits: (user_emb @ sampled_emb.T) / tau  → (batch, num_sampled)
+    sampled_emb = _l2_normalize(keras.ops.take(emb_table, sampled_ids, axis=0))
+    sampled_logits = (
+        keras.ops.matmul(user_emb, keras.ops.transpose(sampled_emb)) / temperature
+    )
 
     # Mask accidental hits where a sampled negative equals the true target
     accidental_hits = keras.ops.equal(
@@ -125,16 +138,30 @@ def build_model(
         Eval output: logits ``float32[batch, vocab_size+1]``.
     """
     import keras
+    import keras_hub
     from recml.layers.keras.hstu import HSTU
     from recml.layers.keras import utils as hstu_utils
     from hstu_rec.metrics import NDCGAtK
 
     vocab_size_with_pad = vocab_size + 1  # index 0 = padding
 
-    # Thin HSTU subclass that forwards attention_bias to each HSTUBlock.
-    # The upstream HSTU.call() accepts attention_bias in its signature but
-    # never passes it through to the decoder blocks; this override fixes that.
+    # Thin HSTU subclass fixing three upstream RecML issues:
+    # 1. Forwards attention_bias to each HSTUBlock (upstream HSTU.call omits it).
+    # 2. Removes duplicate pre-block self.final_norm call.
+    # 3. Uses tie_weights=True on item_embedding to avoid allocating a dead 2x
+    #    reverse_embeddings table when add_head=False.
     class _TimestampHSTU(HSTU):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.item_embedding = keras_hub.layers.ReversibleEmbedding(
+                input_dim=self._vocab_size,
+                output_dim=self._model_dim,
+                embeddings_initializer=keras.initializers.RandomNormal(stddev=0.02),
+                dtype=self.dtype_policy,
+                reverse_dtype=self.compute_dtype,
+                tie_weights=True,
+                name="item_embedding",
+            )
         def call(
             self,
             inputs,
@@ -186,6 +213,7 @@ def build_model(
             # behaves identically to HSTU when no bias is supplied.
             self.hstu = _TimestampHSTU(
                 vocab_size=vocab_size_with_pad,
+                max_positions=max_sequence_length,
                 model_dim=model_dim,
                 num_heads=num_heads,
                 num_layers=num_layers,
@@ -237,11 +265,12 @@ def build_model(
                 attention_bias=attention_bias,
                 training=training,
             )
-            user_emb = self.last_token(seq_out, input_ids)
+            user_emb = _l2_normalize(self.last_token(seq_out, input_ids))
             if training:
                 return user_emb
-            # Tied embedding projection: user_emb @ emb_table.T
-            return keras.ops.matmul(user_emb, keras.ops.transpose(self.embedding_table))
+            # Tied L2-normalised cosine projection scaled by temperature (0.05)
+            norm_table = _l2_normalize(self.embedding_table)
+            return keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
 
         def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
             """Loss computation — the primary gradient customisation point.
@@ -276,7 +305,11 @@ def build_model(
             return [self._loss_tracker, self._ndcg_metric]
 
     model = HSTURecommender()
-    model.compile(optimizer=keras.optimizers.Adam(learning_rate=learning_rate))
+    model.compile(
+        optimizer=keras.optimizers.AdamW(
+            learning_rate=learning_rate, weight_decay=1e-4
+        )
+    )
     return model
 
 
