@@ -38,7 +38,39 @@ def find_mounted_data_dir() -> Path:
     return matches[0].parent
 
 
+def fix_tpu_env() -> None:
+    """Log TPU diagnostics and sanitize Kaggle's broken TPU_* WARNING env vars."""
+    tpu_env = {k: v for k, v in sorted(os.environ.items()) if any(p in k for p in ("TPU", "PJRT", "XLA"))}
+    print("Initial TPU/XLA env:", tpu_env, flush=True)
+    for dev_dir in ("/dev/vfio", "/dev"):
+        p = Path(dev_dir)
+        if p.exists():
+            entries = sorted(x.name for x in p.iterdir() if dev_dir == "/dev/vfio" or "accel" in x.name or "tpu" in x.name)
+            if entries:
+                print(f"Devices in {dev_dir}: {entries}", flush=True)
+
+    defaults = {
+        "TPU_ACCELERATOR_TYPE": "v5litepod-8",
+        "TPU_WORKER_HOSTNAMES": "localhost",
+        "TPU_WORKER_ID": "0",
+        "TPU_HOST_BOUNDS": "1,1,1",
+        "TPU_CHIPS_PER_HOST_BOUNDS": "2,4,1",
+        "TPU_SKIP_MDS_QUERY": "1",
+    }
+    for key, val in defaults.items():
+        cur = os.environ.get(key, "")
+        if not cur or cur.startswith("WARNING"):
+            os.environ[key] = val
+    print(
+        "Sanitized TPU env:",
+        {k: os.environ.get(k) for k in defaults},
+        flush=True,
+    )
+
+
 def main() -> None:
+    fix_tpu_env()
+
     # Ensure JAX sees all 8 TPU v5e cores (install jax[tpu] if image ships CPU-only jax)
     check_tpu = subprocess.run(
         [sys.executable, "-c", "import jax; devs = jax.devices(); print('JAX devices:', devs); assert jax.default_backend() == 'tpu'"],
