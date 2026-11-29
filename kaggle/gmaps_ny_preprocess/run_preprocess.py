@@ -32,7 +32,7 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None) -> Non
 
 def main() -> None:
     if not REPO_DIR.exists():
-        run(["git", "clone", "--recurse-submodules", "-b", "refactor/gmaps-scale", REPO_URL, str(REPO_DIR)])
+        run(["git", "clone", "--recurse-submodules", REPO_URL, str(REPO_DIR)])
     run(["git", "log", "-1", "--oneline"], cwd=REPO_DIR)
 
     run([sys.executable, "-m", "pip", "install", "-q", "sentence-transformers"])
