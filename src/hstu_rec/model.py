@@ -1,6 +1,8 @@
 """HSTURecommender model assembly and compilation."""
 from __future__ import annotations
 
+import math
+
 import keras
 from recml.layers.keras.hstu import RelativeBucketedTimeAndPositionBasedBias
 
@@ -120,10 +122,22 @@ class HSTURecommender(keras.Model):
             name="hstu",
         )
         self.last_token = LastNonPaddingToken(name="last_token")
+        # Learnable softmax temperature (init 0.05, clamped to [0.01, 0.2] in float32)
+        self._log_temp = self.add_weight(
+            shape=(),
+            initializer=keras.initializers.Constant(math.log(0.05)),
+            trainable=True,
+            dtype="float32",
+            name="log_temperature",
+        )
         self._seed_generator = keras.random.SeedGenerator()
         self._loss_tracker = keras.metrics.Mean(name="loss")
         self._ndcg_metric = NDCGAtK(k=10)
         self._hr_metric = HRAtK(k=10)
+
+    @property
+    def temperature(self):
+        return keras.ops.clip(keras.ops.exp(self._log_temp), 0.01, 0.2)
 
     @property
     def embedding_table(self):
@@ -154,15 +168,15 @@ class HSTURecommender(keras.Model):
             attention_bias = sp_bias if attention_bias is None else attention_bias + sp_bias
 
         action_embeddings = None
-        mask_f = keras.ops.cast(keras.ops.expand_dims(padding_mask, -1), "float32")
+        mask_c = keras.ops.cast(keras.ops.expand_dims(padding_mask, -1), self.compute_dtype)
         if self.rating_embedding is not None:
             ratings = keras.ops.cast(inputs["ratings"], "int32")
-            action_embeddings = self.rating_embedding(ratings) * mask_f
+            action_embeddings = self.rating_embedding(ratings) * mask_c
         if self.hour_embedding is not None:
             ts = keras.ops.cast(inputs["timestamps"], "int32")
             hours = keras.ops.mod(keras.ops.floor_divide(ts, 3600), 24)
             dows = keras.ops.mod(keras.ops.floor_divide(ts, 86400) + 4, 7)
-            periodic = (self.hour_embedding(hours) + self.dow_embedding(dows)) * mask_f
+            periodic = (self.hour_embedding(hours) + self.dow_embedding(dows)) * mask_c
             action_embeddings = (
                 periodic if action_embeddings is None else action_embeddings + periodic
             )
@@ -179,11 +193,11 @@ class HSTURecommender(keras.Model):
 
         user_emb = l2_normalize(self.last_token(seq_out, input_ids))
         norm_table = l2_normalize(self.full_embedding_table())
-        logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
+        logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / self.temperature
         if self.cand_dist_bias is not None:
-            logits = logits + self.cand_dist_bias(input_ids)
+            logits = logits + keras.ops.cast(self.cand_dist_bias(input_ids), "float32")
         batch_size = keras.ops.shape(logits)[0]
-        pad_col = keras.ops.full((batch_size, 1), -1e9, dtype=logits.dtype)
+        pad_col = keras.ops.full((batch_size, 1), -1e9, dtype="float32")
         return keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
 
     def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
@@ -194,6 +208,7 @@ class HSTURecommender(keras.Model):
                 y,
                 self._num_sampled,
                 seed=self._seed_generator,
+                temperature=self.temperature,
                 embed_fn=self.embed_items if self.meta_encoder is not None else None,
                 vocab_size=self._vocab_size_with_pad,
                 use_in_batch_negatives=self._use_in_batch_negatives,

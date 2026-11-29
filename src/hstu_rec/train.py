@@ -42,6 +42,10 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
 
     config = load_config(config_path)
 
+    if config.training.mixed_precision:
+        keras.mixed_precision.set_global_policy(config.training.mixed_precision)
+        print(f"Mixed precision policy: {config.training.mixed_precision}")
+
     # Auto-enable data-parallel sharding across all visible GPUs on JAX backend
     try:
         devices = keras.distribution.list_devices()

@@ -47,6 +47,7 @@ class TrainingConfig:
     num_sampled: int = 10000
     use_in_batch_negatives: bool = False
     num_geo_negatives: int = 0
+    mixed_precision: str | None = None
 
 
 @dataclasses.dataclass

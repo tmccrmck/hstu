@@ -5,7 +5,8 @@ import keras
 
 
 def l2_normalize(x, eps: float = 1e-6):
-    """L2-normalise along the last dimension."""
+    """L2-normalise along the last dimension in float32 (safe under mixed_float16)."""
+    x = keras.ops.cast(x, "float32")
     norm = keras.ops.sqrt(keras.ops.sum(keras.ops.square(x), axis=-1, keepdims=True) + eps)
     return x / norm
 
@@ -46,10 +47,11 @@ def sampled_softmax_loss(
             return embed_fn(ids)
         return keras.ops.take(emb_table, ids, axis=0)
 
-    # Flatten leading dims (batch,) or (batch, seq_len) → (N,)
-    flat_user = keras.ops.reshape(user_emb, (-1, model_dim))
+    # Flatten leading dims (batch,) or (batch, seq_len) → (N,) in float32
+    flat_user = keras.ops.cast(keras.ops.reshape(user_emb, (-1, model_dim)), "float32")
     flat_targets = keras.ops.reshape(targets, (-1,))
     n_pos = keras.ops.shape(flat_targets)[0]
+    temp = keras.ops.cast(temperature, "float32")
 
     # Sample negatives uniformly from real item IDs 1..vocab_size-1 (skip padding 0)
     sampled_ids = keras.random.randint(
@@ -58,12 +60,12 @@ def sampled_softmax_loss(
 
     # True item logits: cosine(user_emb[i], item_emb[targets[i]]) / tau → (N, 1)
     true_emb = l2_normalize(_lookup(flat_targets))
-    true_logits = keras.ops.sum(flat_user * true_emb, axis=-1, keepdims=True) / temperature
+    true_logits = keras.ops.sum(flat_user * true_emb, axis=-1, keepdims=True) / temp
 
     # Uniformly-sampled negative logits: (N, num_sampled)
     sampled_emb = l2_normalize(_lookup(sampled_ids))
     neg_ids = sampled_ids
-    neg_logits = keras.ops.matmul(flat_user, keras.ops.transpose(sampled_emb)) / temperature
+    neg_logits = keras.ops.matmul(flat_user, keras.ops.transpose(sampled_emb)) / temp
 
     if use_in_batch_negatives:
         # Take the rightmost target per sequence (static shape (B,), real under k-core)
@@ -73,7 +75,7 @@ def sampled_softmax_loss(
             in_batch_ids = flat_targets
         in_batch_emb = l2_normalize(_lookup(in_batch_ids))
         in_batch_logits = (
-            keras.ops.matmul(flat_user, keras.ops.transpose(in_batch_emb)) / temperature
+            keras.ops.matmul(flat_user, keras.ops.transpose(in_batch_emb)) / temp
         )
         in_batch_pad = keras.ops.expand_dims(keras.ops.equal(in_batch_ids, 0), axis=0)
         in_batch_logits = keras.ops.where(in_batch_pad, -1e9, in_batch_logits)
@@ -122,7 +124,7 @@ def sampled_softmax_loss(
         geo_neg_emb = l2_normalize(_lookup(geo_neg_ids))  # (N, G, D)
         geo_neg_logits = (
             keras.ops.sum(keras.ops.expand_dims(flat_user, axis=1) * geo_neg_emb, axis=-1)
-            / temperature
+            / temp
         )
         if cand_dist_bias is not None:
             geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(

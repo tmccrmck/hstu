@@ -30,3 +30,4 @@ training:
   num_sampled: 1000
   use_in_batch_negatives: true
   num_geo_negatives: 16
+  mixed_precision: mixed_float16
