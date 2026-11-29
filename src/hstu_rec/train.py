@@ -270,7 +270,11 @@ def build_model(
                 return user_emb
             # Tied L2-normalised cosine projection scaled by temperature (0.05)
             norm_table = _l2_normalize(self.embedding_table)
-            return keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
+            logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
+            # Mask padding token ID 0 so it can never appear in top-K recommendations
+            batch_size = keras.ops.shape(logits)[0]
+            pad_col = keras.ops.full((batch_size, 1), -1e9, dtype=logits.dtype)
+            return keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
 
         def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
             """Loss computation — the primary gradient customisation point.

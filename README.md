@@ -18,13 +18,13 @@ uv run preprocess --config configs/video_games.yaml --output data/video_games
 uv run train --config configs/video_games.yaml --data data/video_games
 
 # 3. Evaluate on full test split (HR@10 and NDCG@10)
-uv run evaluate --config configs/video_games.yaml --data data/video_games --model runs/video_games/model.keras
+uv run evaluate --config configs/video_games.yaml --data data/video_games --model runs/video_games/model.weights.h5
 
 # Benchmark throughput (synthetic data, no download required)
 uv run benchmark --config configs/video_games.yaml
 ```
 
-Trained model is saved to `runs/video_games/model.keras`, selected by best validation NDCG@10.
+Trained model weights are saved to `runs/video_games/model.weights.h5`, selected by best validation NDCG@10.
 
 ## Requirements
 
