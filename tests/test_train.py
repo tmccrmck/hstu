@@ -85,7 +85,7 @@ def test_build_model_output_shape():
 
 @pytest.mark.slow
 def test_build_model_training_output_shape():
-    """Model output in training mode is (batch, model_dim) — user embedding."""
+    """Model output in training mode is (batch, seq_len, model_dim) — all-position embeddings."""
     import tensorflow as tf
     from hstu_rec.train import build_model
 
@@ -100,8 +100,8 @@ def test_build_model_training_output_shape():
         num_sampled=50,
     )
     input_ids = tf.constant([[1, 2, 3, 0, 0], [4, 5, 0, 0, 0]], dtype=tf.int32)
-    user_emb = model({"input_ids": input_ids}, training=True)
-    assert user_emb.shape == (2, 16)  # model_dim
+    seq_emb = model({"input_ids": input_ids}, training=True)
+    assert seq_emb.shape == (2, 5, 16)  # (batch, seq_len, model_dim)
 
 
 @pytest.mark.slow
@@ -213,3 +213,13 @@ def test_sampled_softmax_loss_finite_and_masks_hits():
     loss_val = float(keras.ops.convert_to_numpy(loss))
     assert np.isfinite(loss_val)
     assert loss_val > 0.0
+
+    # Also test 3D all-position causal inputs with left-zero-padded targets
+    seq_emb = keras.ops.convert_to_tensor(rng.normal(size=(2, 4, 8)).astype("float32"))
+    seq_targets = keras.ops.convert_to_tensor(
+        np.array([[0, 0, 3, 4], [0, 5, 6, 7]], dtype="int32")
+    )
+    seq_loss = _sampled_softmax_loss(emb_table, seq_emb, seq_targets, num_sampled=15)
+    seq_loss_val = float(keras.ops.convert_to_numpy(seq_loss))
+    assert np.isfinite(seq_loss_val)
+    assert seq_loss_val > 0.0

@@ -41,9 +41,9 @@ def test_load_config_model_fields(video_games_config_path):
 def test_load_config_training_fields(video_games_config_path):
     config = load_config(video_games_config_path)
     assert config.training.batch_size == 128
-    assert config.training.train_steps == 25000
+    assert config.training.train_steps == 15000
     assert config.training.steps_per_eval == 250
-    assert config.training.steps_per_loop == 250
+    assert config.training.steps_per_loop == 150
     assert config.training.model_dir == "runs/video_games"
     assert config.training.num_sampled == 1000
 

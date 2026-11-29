@@ -63,7 +63,7 @@ class TFRecordDataFactory:
             tf.data.Dataset.list_files(self.path, shuffle=self.is_training),
             num_parallel_reads=tf.data.AUTOTUNE,
         )
-        parse_fn = parse_tfrecord_fn(self.max_sequence_length)
+        parse_fn = parse_tfrecord_fn(self.max_sequence_length, is_training=self.is_training)
         ds = ds.map(parse_fn, num_parallel_calls=tf.data.AUTOTUNE)
         if self.is_training:
             ds = ds.shuffle(buffer_size=10_000).repeat()
@@ -72,27 +72,39 @@ class TFRecordDataFactory:
         return ds.batch(self.batch_size, drop_remainder=self.is_training).prefetch(tf.data.AUTOTUNE)
 
 
-def parse_tfrecord_fn(max_sequence_length: int) -> Callable:
+def parse_tfrecord_fn(max_sequence_length: int, is_training: bool = False) -> Callable:
     """Return a function that deserialises one TFRecord example.
+
+    Args:
+        max_sequence_length: Fixed sequence length of ``input_ids`` and ``timestamps``.
+        is_training: If True, parses sequence-level ``target_ids`` of shape
+            ``[max_sequence_length]`` for all-position causal loss.
+            If False, parses scalar ``target_id`` for leave-last-out eval/test.
 
     Returns:
         fn(serialized) -> ({"input_ids": int32[max_seq_len],
-                            "timestamps": int32[max_seq_len]}, int32[])
+                            "timestamps": int32[max_seq_len]},
+                           int32[max_seq_len] if is_training else int32[])
     """
     import tensorflow as tf  # lazy import
 
+    target_key = "target_ids" if is_training else "target_id"
+    target_shape = [max_sequence_length] if is_training else [1]
     feature_spec = {
         "input_ids":  tf.io.FixedLenFeature([max_sequence_length], tf.int64),
         "timestamps": tf.io.FixedLenFeature([max_sequence_length], tf.int64),
-        "target_id":  tf.io.FixedLenFeature([1], tf.int64),
+        target_key:   tf.io.FixedLenFeature(target_shape, tf.int64),
     }
 
     def _parse(serialized: "tf.Tensor"):
         parsed = tf.io.parse_single_example(serialized, feature_spec)
         input_ids  = tf.cast(parsed["input_ids"],  tf.int32)
         timestamps = tf.cast(parsed["timestamps"], tf.int32)
-        target_id  = tf.cast(tf.squeeze(parsed["target_id"], axis=0), tf.int32)
-        return {"input_ids": input_ids, "timestamps": timestamps}, target_id
+        if is_training:
+            target = tf.cast(parsed["target_ids"], tf.int32)
+        else:
+            target = tf.cast(tf.squeeze(parsed["target_id"], axis=0), tf.int32)
+        return {"input_ids": input_ids, "timestamps": timestamps}, target
 
     return _parse
 

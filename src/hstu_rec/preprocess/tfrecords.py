@@ -18,8 +18,11 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     Leave-last-out split per user:
       - test:  input = last max_seq_len items of sequence[:-1], target = sequence[-1]
       - val:   input = last max_seq_len items of sequence[:-2], target = sequence[-2]
-      - train: one example per position j in range(1, L-2):
-               input = last max_seq_len items of sequence[:j], target = sequence[j]
+      - train: single autoregressive sequence per user over sequence[:-2]:
+               input_ids  = _pad_left(sequence[:-3], max_seq_len)
+               timestamps = _pad_left(ts[:-3], max_seq_len)
+               target_ids = _pad_left(sequence[1:-2], max_seq_len)
+               (every non-zero position predicts the next item in one forward pass)
 
     Args:
         df: Filtered DataFrame with columns [user_id, parent_asin, timestamp].
@@ -28,13 +31,22 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     """
     import tensorflow as tf  # lazy import — keeps module importable without TF on PATH
 
-    def _make_example(
+    def _make_eval_example(
         input_ids: list[int], timestamps: list[int], target_id: int
     ) -> tf.train.Example:
         return tf.train.Example(features=tf.train.Features(feature={
             "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
             "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
             "target_id":  tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
+        }))
+
+    def _make_train_example(
+        input_ids: list[int], timestamps: list[int], target_ids: list[int]
+    ) -> tf.train.Example:
+        return tf.train.Example(features=tf.train.Features(feature={
+            "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
+            "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "target_ids": tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
         }))
 
     out = Path(output_dir)
@@ -59,28 +71,30 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
             sorted_df = user_df.sort_values("timestamp")
             seq = [item_map[asin] for asin in sorted_df["parent_asin"]]
             ts  = sorted_df["timestamp"].tolist()
-            L   = len(seq)
 
             test_writer.write(
-                _make_example(
+                _make_eval_example(
                     _pad_left(seq[:-1], max_seq_len),
                     _pad_left(ts[:-1],  max_seq_len),
                     seq[-1],
                 ).SerializeToString()
             )
             val_writer.write(
-                _make_example(
+                _make_eval_example(
                     _pad_left(seq[:-2], max_seq_len),
                     _pad_left(ts[:-2],  max_seq_len),
                     seq[-2],
                 ).SerializeToString()
             )
-            for j in range(1, L - 2):
+            # Autoregressive training sequence: seq[:-2] has len >= 3 under 5-core
+            train_seq = seq[:-2]
+            train_ts  = ts[:-2]
+            if len(train_seq) >= 2:
                 train_writer.write(
-                    _make_example(
-                        _pad_left(seq[:j], max_seq_len),
-                        _pad_left(ts[:j],  max_seq_len),
-                        seq[j],
+                    _make_train_example(
+                        _pad_left(train_seq[:-1], max_seq_len),
+                        _pad_left(train_ts[:-1],  max_seq_len),
+                        _pad_left(train_seq[1:],  max_seq_len),
                     ).SerializeToString()
                 )
     finally:

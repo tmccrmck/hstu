@@ -18,54 +18,64 @@ def _sampled_softmax_loss(
 ):
     """Sampled softmax loss with L2-normalised cosine similarity (backend-agnostic).
 
-    Samples ``num_sampled`` negatives uniformly at random from real item IDs
-    ``1..vocab_size``, then minimises temperature-scaled cross-entropy over
-    ``{true_item} ∪ {negatives}`` with accidental positive hits masked out.
+    Supports both single-position ``(batch, model_dim)`` / ``(batch,)`` and
+    all-position causal ``(batch, seq_len, model_dim)`` / ``(batch, seq_len)``.
+    Positions where ``targets == 0`` (padding) are masked out of the loss.
 
     Args:
         emb_table:   float tensor ``(vocab_size+1, model_dim)``
-        user_emb:    float tensor ``(batch, model_dim)`` (already L2-normalised)
-        targets:     int tensor   ``(batch,)`` — 1-indexed true item IDs
+        user_emb:    float tensor ``(..., model_dim)`` (already L2-normalised)
+        targets:     int tensor   ``(...)`` — 1-indexed true item IDs (0 = padding)
         num_sampled: number of randomly-sampled negatives per step
         seed:        ``keras.random.SeedGenerator`` (required for JAX tracing)
         temperature: softmax temperature scaling cosine similarities
 
     Returns:
-        Scalar mean loss.
+        Scalar mean loss over non-padding positions.
     """
     import keras
 
     vocab_size = keras.ops.shape(emb_table)[0]
-    batch_size = keras.ops.shape(user_emb)[0]
+    model_dim = keras.ops.shape(user_emb)[-1]
+
+    # Flatten leading dims (batch,) or (batch, seq_len) → (N,)
+    flat_user = keras.ops.reshape(user_emb, (-1, model_dim))
+    flat_targets = keras.ops.reshape(targets, (-1,))
+    n_pos = keras.ops.shape(flat_targets)[0]
 
     # Sample negatives uniformly from real item IDs 1..vocab_size-1 (skip padding 0)
     sampled_ids = keras.random.randint(
         shape=(num_sampled,), minval=1, maxval=vocab_size, dtype="int32", seed=seed
     )
 
-    # True item logits: cosine(user_emb[i], emb_table[targets[i]]) / tau  → (batch, 1)
-    true_emb = _l2_normalize(keras.ops.take(emb_table, targets, axis=0))
-    true_logits = keras.ops.sum(user_emb * true_emb, axis=-1, keepdims=True) / temperature
+    # True item logits: cosine(user_emb[i], emb_table[targets[i]]) / tau  → (N, 1)
+    true_emb = _l2_normalize(keras.ops.take(emb_table, flat_targets, axis=0))
+    true_logits = keras.ops.sum(flat_user * true_emb, axis=-1, keepdims=True) / temperature
 
-    # Sampled logits: (user_emb @ sampled_emb.T) / tau  → (batch, num_sampled)
+    # Sampled logits: (flat_user @ sampled_emb.T) / tau  → (N, num_sampled)
     sampled_emb = _l2_normalize(keras.ops.take(emb_table, sampled_ids, axis=0))
     sampled_logits = (
-        keras.ops.matmul(user_emb, keras.ops.transpose(sampled_emb)) / temperature
+        keras.ops.matmul(flat_user, keras.ops.transpose(sampled_emb)) / temperature
     )
 
-    # Mask accidental hits where a sampled negative equals the true target
+    # Mask accidental hits where a sampled negative equals the position's true target
     accidental_hits = keras.ops.equal(
         keras.ops.expand_dims(sampled_ids, axis=0),
-        keras.ops.expand_dims(targets, axis=1),
+        keras.ops.expand_dims(flat_targets, axis=1),
     )
     sampled_logits = keras.ops.where(accidental_hits, -1e9, sampled_logits)
 
     # True item is always at position 0  → label is always 0
     all_logits = keras.ops.concatenate([true_logits, sampled_logits], axis=1)
-    labels = keras.ops.zeros((batch_size,), dtype="int32")
+    labels = keras.ops.zeros((n_pos,), dtype="int32")
 
-    loss = keras.losses.sparse_categorical_crossentropy(labels, all_logits, from_logits=True)
-    return keras.ops.mean(loss)
+    per_pos_loss = keras.losses.sparse_categorical_crossentropy(
+        labels, all_logits, from_logits=True
+    )
+    valid_mask = keras.ops.cast(keras.ops.not_equal(flat_targets, 0), per_pos_loss.dtype)
+    return keras.ops.sum(per_pos_loss * valid_mask) / keras.ops.maximum(
+        keras.ops.sum(valid_mask), 1.0
+    )
 
 
 class LastNonPaddingToken:
@@ -267,9 +277,10 @@ def build_model(
                 attention_bias=attention_bias,
                 training=training,
             )
-            user_emb = _l2_normalize(self.last_token(seq_out, input_ids))
             if training:
-                return user_emb
+                # All-position causal representations: (batch, seq_len, model_dim)
+                return _l2_normalize(seq_out)
+            user_emb = _l2_normalize(self.last_token(seq_out, input_ids))
             # Tied L2-normalised cosine projection scaled by temperature (0.05)
             norm_table = _l2_normalize(self.embedding_table)
             logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
@@ -301,8 +312,8 @@ def build_model(
             return loss
 
         def compute_metrics(self, x, y, y_pred, sample_weight=None):
-            """Update NDCG@10 and HR@10 only when ``y_pred`` is full logits (eval mode)."""
-            if y_pred.shape[-1] == self._vocab_size + 1:
+            """Update NDCG@10 and HR@10 only when ``y_pred`` is 2D full logits (eval mode)."""
+            if len(y_pred.shape) == 2 and y_pred.shape[-1] == self._vocab_size + 1:
                 self._ndcg_metric.update_state(y, y_pred, sample_weight)
                 self._hr_metric.update_state(y, y_pred, sample_weight)
             return {m.name: m.result() for m in self.metrics}

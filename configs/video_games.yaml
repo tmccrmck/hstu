@@ -15,8 +15,8 @@ model:
 
 training:
   batch_size: 128
-  train_steps: 25000
+  train_steps: 15000
   steps_per_eval: 250
-  steps_per_loop: 250
+  steps_per_loop: 150
   model_dir: runs/video_games
   num_sampled: 1000

@@ -57,7 +57,7 @@ def benchmark(
         x = {"input_ids": ids}
         if config.model.use_timestamps:
             x["timestamps"] = rng.integers(0, 10**9, size=(bs, seq_len), dtype=np.int32)
-        y = rng.integers(1, vocab_size + 1, size=(bs,), dtype=np.int32)
+        y = rng.integers(1, vocab_size + 1, size=(bs, seq_len), dtype=np.int32)
         return x, y
 
     # Build the model (weight initialisation happens on first forward pass)

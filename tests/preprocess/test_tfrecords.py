@@ -93,12 +93,12 @@ def test_test_has_one_example_per_user(five_users_df, tmp_path):
 
 @pytest.mark.slow
 def test_train_example_count(five_users_df, tmp_path):
-    # L=7 → range(1, L-2) = range(1,5) → 4 examples per user
+    # All-position causal training: 1 sequence example per user
     from hstu_rec.preprocess.tfrecords import write_tfrecords
     import tensorflow as tf
     write_tfrecords(five_users_df, max_seq_len=50, output_dir=str(tmp_path))
     ds = tf.data.TFRecordDataset(str(tmp_path / "train.tfrecord"))
-    assert sum(1 for _ in ds) == 5 * 4
+    assert sum(1 for _ in ds) == 5
 
 
 @pytest.mark.slow
@@ -132,15 +132,21 @@ def test_input_ids_left_padded_and_targets_real(five_users_df, tmp_path):
     write_tfrecords(five_users_df, max_seq_len=50, output_dir=str(tmp_path))
     features = {
         "input_ids": tf.io.FixedLenFeature([50], tf.int64),
-        "target_id": tf.io.FixedLenFeature([1], tf.int64),
+        "target_ids": tf.io.FixedLenFeature([50], tf.int64),
     }
     train_ds = tf.data.TFRecordDataset(str(tmp_path / "train.tfrecord"))
-    first_padded = 0
+    count = 0
     for raw in train_ds:
         parsed = tf.io.parse_single_example(raw, features)
         ids = parsed["input_ids"].numpy().tolist()
-        target = int(parsed["target_id"].numpy()[0])
-        assert target >= 1  # never padding token
-        if ids.count(0) == 49:
-            first_padded += 1
-    assert first_padded == 5  # one first-example per user
+        targets = parsed["target_ids"].numpy().tolist()
+        # L=7 → train_seq = seq[:-2] has len 5 → 4 input/target pairs, 46 left pads
+        assert ids.count(0) == 46
+        assert targets.count(0) == 46
+        for iid, tid in zip(ids, targets):
+            if iid == 0:
+                assert tid == 0
+            else:
+                assert tid >= 1  # real next-item target
+        count += 1
+    assert count == 5
