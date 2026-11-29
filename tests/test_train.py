@@ -304,3 +304,48 @@ def test_build_model_with_ratings_and_title_embeddings():
     logits = model(inputs, training=False)
     assert logits.shape == (2, 11)
     assert float(np.asarray(logits)[0, 0]) < -1e8
+
+
+@pytest.mark.slow
+def test_build_model_with_spatial_bias_and_periodic_time():
+    """Model with use_spatial_bias=True and use_periodic_time=True runs train & eval."""
+    import numpy as np
+    import tensorflow as tf
+    from hstu_rec.train import build_model
+
+    meta = {
+        "category_ids": np.arange(11, dtype=np.int32) % 3,
+        "brand_ids": np.arange(11, dtype=np.int32) % 4,
+        "price_buckets": np.arange(11, dtype=np.int32) % 5,
+        "latitudes": np.array([0.0] + [40.70 + 0.01 * i for i in range(10)], dtype=np.float32),
+        "longitudes": np.array([0.0] + [-74.00 + 0.01 * i for i in range(10)], dtype=np.float32),
+        "num_categories": 3,
+        "num_brands": 4,
+        "num_price_buckets": 5,
+    }
+    model = build_model(
+        vocab_size=10,
+        max_sequence_length=5,
+        model_dim=16,
+        num_heads=2,
+        num_layers=1,
+        dropout=0.0,
+        learning_rate=1e-3,
+        num_sampled=8,
+        use_timestamps=True,
+        use_periodic_time=True,
+        use_spatial_bias=True,
+        item_metadata=meta,
+    )
+    inputs = {
+        "input_ids": tf.constant([[0, 0, 1, 2, 3], [0, 4, 5, 6, 7]], dtype=tf.int32),
+        "timestamps": tf.constant(
+            [[0, 0, 1_700_000_000, 1_700_003_600, 1_700_086_400],
+             [0, 1_700_000_000, 1_700_010_000, 1_700_020_000, 1_700_030_000]],
+            dtype=tf.int32,
+        ),
+    }
+    assert model(inputs, training=True).shape == (2, 5, 16)
+    logits = model(inputs, training=False)
+    assert logits.shape == (2, 11)
+    assert float(np.asarray(logits)[0, 0]) < -1e8

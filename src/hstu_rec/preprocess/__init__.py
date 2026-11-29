@@ -64,15 +64,15 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
                     f"(dim={tstats['emb_dim']})"
                 )
     elif fmt == "google_maps":
-        json_path = _download.download(config.dataset.review_url, output_dir)
+        gz_path = _google_maps.download_gz(config.dataset.review_url, output_dir)
         df = _google_maps.load_google_maps_reviews(
-            json_path, min_interactions=config.dataset.min_interactions
+            gz_path, min_interactions=config.dataset.min_interactions
         )
         _tfrecords.write_tfrecords(df, config.model.max_sequence_length, output_dir)
 
         if config.dataset.meta_url:
-            meta_path = _download.download(config.dataset.meta_url, output_dir)
-            stats = _google_maps.write_google_maps_metadata(meta_path, output_dir)
+            meta_gz_path = _google_maps.download_gz(config.dataset.meta_url, output_dir)
+            stats = _google_maps.write_google_maps_metadata(meta_gz_path, output_dir)
             print(
                 f"Google Maps metadata matched {stats['matched']}/{stats['vocab_size']} places "
                 f"({stats['num_categories']} categories, {stats['num_geo_cells']} geo cells)"

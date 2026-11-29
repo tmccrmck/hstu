@@ -122,10 +122,12 @@ def main(
         item_metadata=item_metadata,
         use_ratings=config.model.use_ratings,
         title_embeddings=title_embeddings,
+        use_spatial_bias=config.model.use_spatial_bias,
+        use_periodic_time=config.model.use_periodic_time,
     )
 
     dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}
-    if config.model.use_timestamps:
+    if config.model.use_timestamps or config.model.use_periodic_time:
         dummy["timestamps"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
     if config.model.use_ratings:
         dummy["ratings"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
@@ -137,7 +139,7 @@ def main(
         history_ids=history_ids,
         max_sequence_length=config.model.max_sequence_length,
         top_k=top_k,
-        use_timestamps=config.model.use_timestamps,
+        use_timestamps=config.model.use_timestamps or config.model.use_periodic_time,
         use_ratings=config.model.use_ratings,
     )
 

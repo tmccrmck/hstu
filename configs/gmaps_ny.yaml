@@ -1,0 +1,30 @@
+dataset:
+  name: gmaps_ny
+  format: google_maps
+  review_url: https://mcauleylab.ucsd.edu/public_datasets/gdrive/googlelocal/review-New_York_10.json.gz
+  meta_url: https://mcauleylab.ucsd.edu/public_datasets/gdrive/googlelocal/meta-New_York.json.gz
+  min_interactions: 10
+
+model:
+  vocab_size: null
+  max_sequence_length: 50
+  model_dim: 128
+  num_heads: 4
+  num_layers: 4
+  dropout: 0.3
+  learning_rate: 0.001
+  use_timestamps: true
+  use_periodic_time: true
+  use_spatial_bias: true
+  use_item_metadata: true
+  use_ratings: true
+  use_title_embeddings: true
+
+training:
+  batch_size: 128
+  train_steps: 10000
+  steps_per_eval: 250
+  steps_per_loop: 200
+  model_dir: runs/gmaps_ny
+  num_sampled: 1000
+  use_in_batch_negatives: true

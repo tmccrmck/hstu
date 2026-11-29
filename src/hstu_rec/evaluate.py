@@ -93,11 +93,13 @@ def main(
         item_metadata=item_metadata,
         use_ratings=config.model.use_ratings,
         title_embeddings=title_embeddings,
+        use_spatial_bias=config.model.use_spatial_bias,
+        use_periodic_time=config.model.use_periodic_time,
     )
 
     # Build weights by running a single dummy forward pass, then load checkpoint.
     dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}
-    if config.model.use_timestamps:
+    if config.model.use_timestamps or config.model.use_periodic_time:
         dummy["timestamps"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
     if config.model.use_ratings:
         dummy["ratings"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)

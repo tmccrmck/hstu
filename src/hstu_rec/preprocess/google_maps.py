@@ -1,36 +1,90 @@
 """UCSD Google Local Data (Google Maps) review and business metadata preprocessing.
 
+Streams directly from ``.json.gz`` (or uncompressed ``.json``) into compact
+integer-indexed arrays so large states like New York (1.3 GB gz) and California
+(3.0 GB gz) stay well within 30 GB RAM.
+
 Maps Google Maps reviews and business metadata onto the standard ``hstu_rec``
-schema so TFRecord writing, training, evaluation, and ``uv run recommend``
-work out of the box:
-  - ``gmap_id``   → ``parent_asin`` (item ID)
-  - ``time``      → ``timestamp`` (Unix ms normalised to Unix seconds)
-  - ``rating``    → ``rating`` (1..5 star rating)
+schema:
+  - ``gmap_id``                → ``parent_asin`` (item ID)
+  - ``time``                   → ``timestamp`` (Unix ms normalised to Unix seconds)
+  - ``rating``                 → ``rating`` (1..5 star rating)
   - ``category[0]``            → ``category_ids``
   - ``(lat, lon)`` grid cell   → ``brand_ids`` (~1 km spatial neighbourhood)
   - ``price`` (``$``..``$$$$``)→ ``price_buckets``
+  - ``latitude``, ``longitude``→ ``latitudes``, ``longitudes`` (for pairwise Haversine bias)
   - ``name — categories. desc``→ ``item_titles.parquet`` (for MiniLM title embeddings)
 """
 from __future__ import annotations
 
+import array
+import gzip
 import json
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
+import requests
+from tqdm import tqdm
+
+
+def download_gz(url: str, output_dir: str | Path) -> Path:
+    """Download a ``.json.gz`` file without decompressing it to disk (cache-skip)."""
+    filename_gz = Path(urlparse(url).path).name
+    cache_dir = Path(output_dir) / "cache"
+    gz_path = cache_dir / filename_gz
+
+    if gz_path.exists():
+        print(f"Cache hit: {gz_path}")
+        return gz_path
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Downloading {url} ...")
+    try:
+        with requests.get(url, stream=True) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("content-length", 0))
+            with open(gz_path, "wb") as f, tqdm(total=total, unit="B", unit_scale=True) as bar:
+                for chunk in resp.iter_content(chunk_size=1 << 20):
+                    f.write(chunk)
+                    bar.update(len(chunk))
+    except Exception:
+        gz_path.unlink(missing_ok=True)
+        raise
+
+    return gz_path
+
+
+def _open_json_lines(path: Path):
+    if str(path).endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, "r", encoding="utf-8")
 
 
 def load_google_maps_reviews(
     json_path: str | Path,
     min_interactions: int,
 ) -> pd.DataFrame:
-    """Load a Google Local review JSONL file and apply iterative k-core filtering.
+    """Stream a Google Local review ``.json`` / ``.json.gz`` and apply iterative k-core filtering.
+
+    Uses compact int32 codes during ingestion so 10M–30M-row states stay under ~2 GB RAM.
 
     Returns:
         DataFrame with columns ``[user_id, parent_asin, timestamp, rating]``.
     """
-    rows = []
-    with open(json_path) as f:
+    path = Path(json_path)
+    uid_map: dict[str, int] = {}
+    gid_map: dict[str, int] = {}
+    uid_list: list[str] = []
+    gid_list: list[str] = []
+
+    u_arr = array.array("i")
+    g_arr = array.array("i")
+    t_arr = array.array("q")
+    r_arr = array.array("b")
+
+    with _open_json_lines(path) as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -41,33 +95,58 @@ def load_google_maps_reviews(
             ts_raw = obj.get("time")
             if not uid or not gid or ts_raw is None:
                 continue
+            uid_s = str(uid)
+            gid_s = str(gid)
+            u_code = uid_map.get(uid_s)
+            if u_code is None:
+                u_code = len(uid_list)
+                uid_map[uid_s] = u_code
+                uid_list.append(uid_s)
+            g_code = gid_map.get(gid_s)
+            if g_code is None:
+                g_code = len(gid_list)
+                gid_map[gid_s] = g_code
+                gid_list.append(gid_s)
+
             ts = int(ts_raw)
             if ts > 10**11:
                 ts //= 1000
             raw_rating = obj.get("rating")
             rating = min(max(int(round(float(raw_rating))), 0), 5) if raw_rating is not None else 0
-            rows.append({
-                "user_id": str(uid),
-                "parent_asin": str(gid),
-                "timestamp": ts,
-                "rating": rating,
-            })
 
-    df = pd.DataFrame(rows, columns=["user_id", "parent_asin", "timestamp", "rating"])
-    df = df.astype({"user_id": object, "parent_asin": object, "timestamp": "int64", "rating": "int64"})
+            u_arr.append(u_code)
+            g_arr.append(g_code)
+            t_arr.append(ts)
+            r_arr.append(rating)
 
-    while True:
-        user_counts = df["user_id"].value_counts()
-        item_counts = df["parent_asin"].value_counts()
-        valid_users = user_counts[user_counts >= min_interactions].index
-        valid_items = item_counts[item_counts >= min_interactions].index
-        filtered = df[
-            df["user_id"].isin(valid_users) & df["parent_asin"].isin(valid_items)
-        ]
-        if len(filtered) == len(df):
+    u_np = np.frombuffer(u_arr, dtype=np.int32).copy()
+    g_np = np.frombuffer(g_arr, dtype=np.int32).copy()
+    t_np = np.frombuffer(t_arr, dtype=np.int64).copy()
+    r_np = np.frombuffer(r_arr, dtype=np.int8).copy()
+    del u_arr, g_arr, t_arr, r_arr, uid_map, gid_map
+
+    # Fast NumPy iterative k-core filtering on int32 codes
+    n_users = len(uid_list)
+    n_items = len(gid_list)
+    while len(u_np) > 0:
+        u_counts = np.bincount(u_np, minlength=n_users)
+        g_counts = np.bincount(g_np, minlength=n_items)
+        keep = (u_counts[u_np] >= min_interactions) & (g_counts[g_np] >= min_interactions)
+        if keep.all():
             break
-        df = filtered.reset_index(drop=True)
+        u_np = u_np[keep]
+        g_np = g_np[keep]
+        t_np = t_np[keep]
+        r_np = r_np[keep]
 
+    uid_arr = np.asarray(uid_list, dtype=object)
+    gid_arr = np.asarray(gid_list, dtype=object)
+    df = pd.DataFrame({
+        "user_id": uid_arr[u_np],
+        "parent_asin": gid_arr[g_np],
+        "timestamp": t_np,
+        "rating": r_np.astype(np.int64),
+    })
     return df
 
 
@@ -78,7 +157,6 @@ def _parse_gmaps_price(raw) -> int:
     s = raw.strip()
     if not s:
         return 0
-    # Count currency symbols (handles '$', '$$', '₩₩', etc.)
     return min(max(len(s), 1), 4)
 
 
@@ -100,14 +178,14 @@ def write_google_maps_metadata(
     grid_deg: float = 0.01,
     max_cells: int = 4096,
 ) -> dict[str, int]:
-    """Build ``item_metadata.npz`` and ``item_titles.parquet`` from Google Maps metadata."""
+    """Build ``item_metadata.npz`` (including lat/lon) and ``item_titles.parquet``."""
     out = Path(output_dir)
     item_df = pd.read_parquet(out / "item_map.parquet")
     gid_to_id = dict(zip(item_df["parent_asin"], item_df["item_id"]))
     vocab_size = int((out / "vocab_size.txt").read_text().strip())
 
-    raw_records: dict[int, tuple[str, str, str, int]] = {}
-    with open(meta_json_path) as f:
+    raw_records: dict[int, tuple[str, str, str, int, float, float]] = {}
+    with _open_json_lines(Path(meta_json_path)) as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -122,7 +200,11 @@ def write_google_maps_metadata(
                 cats = [cats]
             cats = [str(c).strip() for c in cats if c]
             primary_cat = cats[0] if cats else ""
-            cell = _geo_cell(obj.get("latitude"), obj.get("longitude"), grid_deg=grid_deg)
+            raw_lat = obj.get("latitude")
+            raw_lon = obj.get("longitude")
+            lat_f = float(raw_lat) if raw_lat is not None else 0.0
+            lon_f = float(raw_lon) if raw_lon is not None else 0.0
+            cell = _geo_cell(raw_lat, raw_lon, grid_deg=grid_deg)
             price_bucket = _parse_gmaps_price(obj.get("price"))
 
             name = str(obj.get("name") or "").strip()
@@ -133,11 +215,11 @@ def write_google_maps_metadata(
             if desc:
                 rich_title = f"{rich_title}. {desc}" if rich_title else desc
 
-            raw_records[item_id] = (primary_cat, cell, rich_title, price_bucket)
+            raw_records[item_id] = (primary_cat, cell, rich_title, price_bucket, lat_f, lon_f)
 
     cat_counts: dict[str, int] = {}
     cell_counts: dict[str, int] = {}
-    for cat, cell, _title, _price in raw_records.values():
+    for cat, cell, _title, _price, _lat, _lon in raw_records.values():
         if cat:
             cat_counts[cat] = cat_counts.get(cat, 0) + 1
         if cell:
@@ -152,13 +234,17 @@ def write_google_maps_metadata(
     category_ids = np.zeros(vocab_size + 1, dtype=np.int32)
     brand_ids = np.zeros(vocab_size + 1, dtype=np.int32)
     price_buckets = np.zeros(vocab_size + 1, dtype=np.int32)
+    latitudes = np.zeros(vocab_size + 1, dtype=np.float32)
+    longitudes = np.zeros(vocab_size + 1, dtype=np.float32)
 
     title_rows = []
     id_to_gid = {int(v): k for k, v in gid_to_id.items()}
-    for item_id, (cat, cell, rich_title, price_bucket) in raw_records.items():
+    for item_id, (cat, cell, rich_title, price_bucket, lat_f, lon_f) in raw_records.items():
         category_ids[item_id] = cat_to_id.get(cat, 0)
         brand_ids[item_id] = cell_to_id.get(cell, 0)
         price_buckets[item_id] = price_bucket
+        latitudes[item_id] = lat_f
+        longitudes[item_id] = lon_f
         title_rows.append({
             "item_id": item_id,
             "parent_asin": id_to_gid[item_id],
@@ -173,6 +259,8 @@ def write_google_maps_metadata(
         category_ids=category_ids,
         brand_ids=brand_ids,
         price_buckets=price_buckets,
+        latitudes=latitudes,
+        longitudes=longitudes,
         num_categories=np.int32(num_categories),
         num_brands=np.int32(num_brands),
         num_price_buckets=np.int32(8),

@@ -96,3 +96,12 @@ def test_gmaps_dc_config_loads():
     assert cfg.dataset.format == "google_maps"
     assert "District_of_Columbia" in cfg.dataset.review_url
     assert cfg.model.use_title_embeddings is True
+
+
+def test_gmaps_ny_config_loads():
+    cfg = load_config(Path(__file__).parent.parent.parent / "configs" / "gmaps_ny.yaml")
+    assert cfg.dataset.format == "google_maps"
+    assert "New_York" in cfg.dataset.review_url
+    assert cfg.model.use_spatial_bias is True
+    assert cfg.model.use_periodic_time is True
+    assert cfg.model.use_title_embeddings is True

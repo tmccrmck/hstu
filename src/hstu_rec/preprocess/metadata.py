@@ -151,7 +151,7 @@ def load_item_metadata(data_dir: str | Path) -> dict[str, np.ndarray | int]:
             "Set dataset.meta_url in config and re-run preprocess."
         )
     data = np.load(path)
-    return {
+    out = {
         "category_ids": data["category_ids"],
         "brand_ids": data["brand_ids"],
         "price_buckets": data["price_buckets"],
@@ -159,6 +159,10 @@ def load_item_metadata(data_dir: str | Path) -> dict[str, np.ndarray | int]:
         "num_brands": int(data["num_brands"]),
         "num_price_buckets": int(data["num_price_buckets"]),
     }
+    if "latitudes" in data and "longitudes" in data:
+        out["latitudes"] = data["latitudes"]
+        out["longitudes"] = data["longitudes"]
+    return out
 
 
 def write_title_embeddings(

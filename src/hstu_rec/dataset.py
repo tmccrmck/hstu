@@ -29,6 +29,8 @@ class ModelConfig:
     use_item_metadata: bool = False
     use_ratings: bool = False
     use_title_embeddings: bool = False
+    use_spatial_bias: bool = False
+    use_periodic_time: bool = False
 
 
 @dataclasses.dataclass

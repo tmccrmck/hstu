@@ -180,6 +180,8 @@ def build_model(
     item_metadata: dict | None = None,
     use_ratings: bool = False,
     title_embeddings=None,
+    use_spatial_bias: bool = False,
+    use_periodic_time: bool = False,
 ) -> "keras.Model":
     """Build and compile the HSTU next-item prediction model.
 
@@ -207,6 +209,7 @@ def build_model(
     """
     import keras
     import keras_hub
+    import numpy as np
     from recml.layers.keras.hstu import HSTU
     from recml.layers.keras import utils as hstu_utils
     from hstu_rec.metrics import HRAtK, NDCGAtK
@@ -266,6 +269,54 @@ def build_model(
                 t = self.title_proj(self._title_embs)
                 out = t if out is None else out + t
             return out
+
+    class _RelativeSpatialDistanceBias(keras.layers.Layer):
+        """Log-bucketed pairwise Haversine distance attention bias ``(B, L, L)``."""
+
+        def __init__(self, latitudes, longitudes, num_buckets: int = 32, **kwargs):
+            super().__init__(**kwargs)
+            self._num_buckets = num_buckets
+            deg2rad = np.float32(np.pi / 180.0)
+            lats = np.asarray(latitudes, dtype=np.float32)
+            lons = np.asarray(longitudes, dtype=np.float32)
+            self._lat_rad = keras.ops.convert_to_tensor(lats * deg2rad, dtype="float32")
+            self._lon_rad = keras.ops.convert_to_tensor(lons * deg2rad, dtype="float32")
+            self._valid = keras.ops.convert_to_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
+
+        def build(self, input_shape):
+            self._dist_w = self.add_weight(
+                shape=(self._num_buckets + 1,),
+                initializer=keras.initializers.RandomNormal(mean=0.0, stddev=0.02),
+                trainable=True,
+                name="dist_w",
+            )
+
+        def call(self, input_ids):
+            lat = keras.ops.take(self._lat_rad, input_ids, axis=0)
+            lon = keras.ops.take(self._lon_rad, input_ids, axis=0)
+            valid = keras.ops.take(self._valid, input_ids, axis=0)
+
+            dlat = keras.ops.expand_dims(lat, 2) - keras.ops.expand_dims(lat, 1)
+            dlon = keras.ops.expand_dims(lon, 2) - keras.ops.expand_dims(lon, 1)
+            a = (
+                keras.ops.square(keras.ops.sin(dlat * 0.5))
+                + keras.ops.cos(keras.ops.expand_dims(lat, 2))
+                * keras.ops.cos(keras.ops.expand_dims(lat, 1))
+                * keras.ops.square(keras.ops.sin(dlon * 0.5))
+            )
+            a = keras.ops.clip(a, 0.0, 1.0)
+            dist_km = 2.0 * 6371.0 * keras.ops.arcsin(keras.ops.sqrt(a))
+
+            # Log2 buckets: 100m→1, 300m→2, 1km→3, 5km→5, 50km→9, 1000km→13
+            buckets = keras.ops.floor(keras.ops.log2(1.0 + dist_km * 10.0)) + 1.0
+            buckets = keras.ops.cast(
+                keras.ops.clip(buckets, 1.0, float(self._num_buckets)), "int32"
+            )
+            pair_valid = keras.ops.logical_and(
+                keras.ops.expand_dims(valid, 2), keras.ops.expand_dims(valid, 1)
+            )
+            buckets = keras.ops.where(pair_valid, buckets, keras.ops.zeros_like(buckets))
+            return keras.ops.take(self._dist_w, buckets, axis=0)
 
     # Thin HSTU subclass fixing three upstream RecML issues:
     # 1. Forwards attention_bias to each HSTUBlock (upstream HSTU.call omits it).
@@ -350,6 +401,31 @@ def build_model(
                 if use_ratings
                 else None
             )
+            self.hour_embedding = (
+                keras.layers.Embedding(24, model_dim, name="hour_embedding")
+                if use_periodic_time
+                else None
+            )
+            self.dow_embedding = (
+                keras.layers.Embedding(7, model_dim, name="dow_embedding")
+                if use_periodic_time
+                else None
+            )
+            has_coords = (
+                use_spatial_bias
+                and item_metadata is not None
+                and "latitudes" in item_metadata
+                and "longitudes" in item_metadata
+            )
+            self.spatial_bias = (
+                _RelativeSpatialDistanceBias(
+                    item_metadata["latitudes"],
+                    item_metadata["longitudes"],
+                    name="spatial_bias",
+                )
+                if has_coords
+                else None
+            )
             self.hstu = _TimestampHSTU(
                 meta_encoder=self.meta_encoder,
                 vocab_size=vocab_size_with_pad,
@@ -407,13 +483,23 @@ def build_model(
             if self.time_bias is not None:
                 timestamps = keras.ops.cast(inputs["timestamps"], "int32")
                 attention_bias = self.time_bias(timestamps)
+            if self.spatial_bias is not None:
+                sp_bias = self.spatial_bias(input_ids)
+                attention_bias = sp_bias if attention_bias is None else attention_bias + sp_bias
 
             action_embeddings = None
+            mask_f = keras.ops.cast(keras.ops.expand_dims(padding_mask, -1), "float32")
             if self.rating_embedding is not None:
                 ratings = keras.ops.cast(inputs["ratings"], "int32")
-                # Zero out padding positions so padding tokens stay unaffected
-                mask_f = keras.ops.cast(keras.ops.expand_dims(padding_mask, -1), "float32")
                 action_embeddings = self.rating_embedding(ratings) * mask_f
+            if self.hour_embedding is not None:
+                ts = keras.ops.cast(inputs["timestamps"], "int32")
+                hours = keras.ops.mod(keras.ops.floor_divide(ts, 3600), 24)
+                dows = keras.ops.mod(keras.ops.floor_divide(ts, 86400) + 4, 7)
+                periodic = (self.hour_embedding(hours) + self.dow_embedding(dows)) * mask_f
+                action_embeddings = (
+                    periodic if action_embeddings is None else action_embeddings + periodic
+                )
 
             seq_out = self.hstu(
                 input_ids,
@@ -542,6 +628,8 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         item_metadata=item_metadata,
         use_ratings=config.model.use_ratings,
         title_embeddings=title_embeddings,
+        use_spatial_bias=config.model.use_spatial_bias,
+        use_periodic_time=config.model.use_periodic_time,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()
