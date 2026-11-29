@@ -12,6 +12,7 @@ from hstu_rec.layers import (
     LastNonPaddingToken,
     RelativeSpatialDistanceBias,
     TimestampHSTU,
+    to_replicated_tensor,
 )
 from hstu_rec.losses import l2_normalize, sampled_softmax_loss
 from hstu_rec.metrics import HRAtK, NDCGAtK
@@ -50,12 +51,12 @@ class HSTURecommender(keras.Model):
         self._num_geo_negatives = num_geo_negatives
 
         self._probs_tensor = (
-            keras.ops.convert_to_tensor(item_probs, dtype="float32")
+            to_replicated_tensor(item_probs, dtype="float32")
             if item_probs is not None
             else None
         )
         self._geo_neighbors_tensor = (
-            keras.ops.convert_to_tensor(item_metadata["geo_neighbors"], dtype="int32")
+            to_replicated_tensor(item_metadata["geo_neighbors"], dtype="int32")
             if (
                 item_metadata is not None
                 and "geo_neighbors" in item_metadata

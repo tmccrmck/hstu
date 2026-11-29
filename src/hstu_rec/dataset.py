@@ -69,6 +69,7 @@ class TFRecordDataFactory:
     batch_size: int
     max_sequence_length: int
     is_training: bool
+    drop_remainder: bool | None = None
 
     def make(self) -> "tf.data.Dataset":
         import tensorflow as tf  # lazy import
@@ -80,10 +81,11 @@ class TFRecordDataFactory:
         parse_fn = parse_tfrecord_fn(self.max_sequence_length, is_training=self.is_training)
         ds = ds.map(parse_fn, num_parallel_calls=tf.data.AUTOTUNE)
         if self.is_training:
-            ds = ds.shuffle(buffer_size=10_000).repeat()
-        # drop_remainder only during training (fixed batch shapes for XLA);
-        # eval/test must not discard the final partial batch
-        return ds.batch(self.batch_size, drop_remainder=self.is_training).prefetch(tf.data.AUTOTUNE)
+            options = tf.data.Options()
+            options.experimental_deterministic = False
+            ds = ds.with_options(options).shuffle(buffer_size=10_000).repeat()
+        drop_rem = self.is_training if self.drop_remainder is None else self.drop_remainder
+        return ds.batch(self.batch_size, drop_remainder=drop_rem).prefetch(tf.data.AUTOTUNE)
 
 
 def parse_tfrecord_fn(max_sequence_length: int, is_training: bool = False) -> Callable:

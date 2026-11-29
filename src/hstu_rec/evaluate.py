@@ -57,11 +57,14 @@ def main(
         data_dir    = args.data
         model_path  = args.model
 
+    import keras
     import numpy as np
     from hstu_rec.dataset import load_config, make_data_factory
     from hstu_rec.train import build_model
 
     config = load_config(config_path)
+    if config.training.mixed_precision:
+        keras.mixed_precision.set_global_policy(config.training.mixed_precision)
 
     vocab_size_path = Path(data_dir) / "vocab_size.txt"
     if not vocab_size_path.exists():

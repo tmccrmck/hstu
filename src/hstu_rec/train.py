@@ -46,16 +46,15 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         keras.mixed_precision.set_global_policy(config.training.mixed_precision)
         print(f"Mixed precision policy: {config.training.mixed_precision}")
 
-    # Auto-enable data-parallel sharding across all visible GPUs on JAX backend
-    try:
-        devices = keras.distribution.list_devices()
-        if len(devices) > 1:
-            keras.distribution.set_distribution(
-                keras.distribution.DataParallel(devices=devices)
-            )
-            print(f"Enabled DataParallel across {len(devices)} devices: {devices}")
-    except Exception as exc:
-        print(f"DataParallel skipped ({exc}); using default single-device placement.")
+    # Auto-enable data-parallel sharding across all visible GPUs/TPUs on JAX backend
+    num_devices = 1
+    devices = keras.distribution.list_devices()
+    if len(devices) > 1:
+        keras.distribution.set_distribution(
+            keras.distribution.DataParallel(devices=devices)
+        )
+        num_devices = len(devices)
+        print(f"Enabled DataParallel across {num_devices} devices: {devices}")
 
     vocab_size_path = Path(data_dir) / "vocab_size.txt"
     if not vocab_size_path.exists():
@@ -102,7 +101,11 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()
-    val_ds = make_data_factory(config, data_dir, "val").make()
+    val_factory = make_data_factory(config, data_dir, "val")
+    if num_devices > 1:
+        # DataParallel requires every batch dim to be divisible by num_devices
+        val_factory.drop_remainder = True
+    val_ds = val_factory.make()
 
     os.makedirs(config.training.model_dir, exist_ok=True)
     weights_path = os.path.join(config.training.model_dir, "model.weights.h5")

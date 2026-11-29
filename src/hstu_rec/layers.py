@@ -8,6 +8,18 @@ from recml.layers.keras import utils as hstu_utils
 from recml.layers.keras.hstu import HSTU
 
 
+def to_replicated_tensor(arr, dtype: str):
+    """Convert array to tensor replicated across the active Keras DeviceMesh (if any)."""
+    t = keras.ops.convert_to_tensor(arr, dtype=dtype)
+    dist = keras.distribution.distribution()
+    if dist is not None and hasattr(dist, "device_mesh") and dist.device_mesh is not None:
+        layout = keras.distribution.TensorLayout(
+            axes=(None,) * len(t.shape), device_mesh=dist.device_mesh
+        )
+        t = keras.distribution.distribute_tensor(t, layout)
+    return t
+
+
 class LastNonPaddingToken(keras.layers.Layer):
     """Extract the hidden state at the last non-padding position (padding ID = 0)."""
 
@@ -38,10 +50,15 @@ class ItemMetadataEncoder(keras.layers.Layer):
         self._has_geo = (
             meta is not None and "latitudes" in meta and "longitudes" in meta
         )
+        table_dtype = (
+            "bfloat16"
+            if keras.mixed_precision.global_policy().compute_dtype == "bfloat16"
+            else "float16"
+        )
         if self._has_meta:
-            self._cat_ids = keras.ops.convert_to_tensor(meta["category_ids"], dtype="int32")
-            self._brand_ids = keras.ops.convert_to_tensor(meta["brand_ids"], dtype="int32")
-            self._price_buckets = keras.ops.convert_to_tensor(meta["price_buckets"], dtype="int32")
+            self._cat_ids = to_replicated_tensor(meta["category_ids"], dtype="int32")
+            self._brand_ids = to_replicated_tensor(meta["brand_ids"], dtype="int32")
+            self._price_buckets = to_replicated_tensor(meta["price_buckets"], dtype="int32")
             self.cat_emb = keras.layers.Embedding(int(meta["num_categories"]), 16, name="cat_emb")
             self.brand_emb = keras.layers.Embedding(int(meta["num_brands"]), 16, name="brand_emb")
             self.price_emb = keras.layers.Embedding(int(meta["num_price_buckets"]), 8, name="price_emb")
@@ -61,10 +78,10 @@ class ItemMetadataEncoder(keras.layers.Layer):
                 )
                 * valid
             )
-            self._geo_fourier = keras.ops.convert_to_tensor(fourier, dtype="float16")
+            self._geo_fourier = to_replicated_tensor(fourier, dtype=table_dtype)
             self.geo_proj = keras.layers.Dense(out_dim, use_bias=False, name="geo_proj")
         if self._has_titles:
-            self._title_embs = keras.ops.convert_to_tensor(title_embs, dtype="float16")
+            self._title_embs = to_replicated_tensor(title_embs, dtype=table_dtype)
             self.title_proj = keras.layers.Dense(out_dim, use_bias=False, name="title_proj")
 
     def call(self, item_ids):
@@ -75,10 +92,10 @@ class ItemMetadataEncoder(keras.layers.Layer):
             p = self.price_emb(keras.ops.take(self._price_buckets, item_ids, axis=0))
             out = self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1))
         if self._has_geo:
-            g = self.geo_proj(keras.ops.cast(keras.ops.take(self._geo_fourier, item_ids, axis=0), "float32"))
+            g = self.geo_proj(keras.ops.cast(keras.ops.take(self._geo_fourier, item_ids, axis=0), self.compute_dtype))
             out = g if out is None else out + g
         if self._has_titles:
-            t = self.title_proj(keras.ops.cast(keras.ops.take(self._title_embs, item_ids, axis=0), "float32"))
+            t = self.title_proj(keras.ops.cast(keras.ops.take(self._title_embs, item_ids, axis=0), self.compute_dtype))
             out = t if out is None else out + t
         return out
 
@@ -90,10 +107,10 @@ class ItemMetadataEncoder(keras.layers.Layer):
             p = self.price_emb(self._price_buckets)
             out = self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1))
         if self._has_geo:
-            g = self.geo_proj(keras.ops.cast(self._geo_fourier, "float32"))
+            g = self.geo_proj(keras.ops.cast(self._geo_fourier, self.compute_dtype))
             out = g if out is None else out + g
         if self._has_titles:
-            t = self.title_proj(keras.ops.cast(self._title_embs, "float32"))
+            t = self.title_proj(keras.ops.cast(self._title_embs, self.compute_dtype))
             out = t if out is None else out + t
         return out
 
@@ -107,9 +124,9 @@ class RelativeSpatialDistanceBias(keras.layers.Layer):
         deg2rad = np.float32(np.pi / 180.0)
         lats = np.asarray(latitudes, dtype=np.float32)
         lons = np.asarray(longitudes, dtype=np.float32)
-        self._lat_rad = keras.ops.convert_to_tensor(lats * deg2rad, dtype="float32")
-        self._lon_rad = keras.ops.convert_to_tensor(lons * deg2rad, dtype="float32")
-        self._valid = keras.ops.convert_to_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
+        self._lat_rad = to_replicated_tensor(lats * deg2rad, dtype="float32")
+        self._lon_rad = to_replicated_tensor(lons * deg2rad, dtype="float32")
+        self._valid = to_replicated_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
 
     def build(self, input_shape):
         self._dist_w = self.add_weight(
@@ -153,9 +170,9 @@ class CandidateDistanceBias(keras.layers.Layer):
         deg2rad = np.float32(np.pi / 180.0)
         lats = np.asarray(latitudes, dtype=np.float32)
         lons = np.asarray(longitudes, dtype=np.float32)
-        self._lat_rad = keras.ops.convert_to_tensor(lats * deg2rad, dtype="float32")
-        self._lon_rad = keras.ops.convert_to_tensor(lons * deg2rad, dtype="float32")
-        self._valid = keras.ops.convert_to_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
+        self._lat_rad = to_replicated_tensor(lats * deg2rad, dtype="float32")
+        self._lon_rad = to_replicated_tensor(lons * deg2rad, dtype="float32")
+        self._valid = to_replicated_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
         self._dist_w = self.add_weight(
             shape=(self._num_buckets + 1,),
             initializer="zeros",

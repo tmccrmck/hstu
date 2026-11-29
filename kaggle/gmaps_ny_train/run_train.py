@@ -61,8 +61,9 @@ def main() -> None:
         run([sys.executable, "-m", "pip", "install", "-q", "pytest", "pytest-timeout"])
         run([sys.executable, "-m", "pytest", "-q", "-m", ""], cwd=REPO_DIR, env=env)
 
-    if MOUNTED_DATA_DIR.exists():
-        data_dir = MOUNTED_DATA_DIR
+    matches = list(Path("/kaggle/input").rglob("vocab_size.txt"))
+    if matches:
+        data_dir = matches[0].parent
         print(f"Using pre-mounted data: {data_dir}", flush=True)
     else:
         data_dir = FALLBACK_DATA_DIR
