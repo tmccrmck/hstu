@@ -33,20 +33,22 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     import tensorflow as tf  # lazy import — keeps module importable without TF on PATH
 
     def _make_eval_example(
-        input_ids: list[int], timestamps: list[int], target_id: int
+        input_ids: list[int], timestamps: list[int], ratings: list[int], target_id: int
     ) -> tf.train.Example:
         return tf.train.Example(features=tf.train.Features(feature={
             "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
             "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
             "target_id":  tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
         }))
 
     def _make_train_example(
-        input_ids: list[int], timestamps: list[int], target_ids: list[int]
+        input_ids: list[int], timestamps: list[int], ratings: list[int], target_ids: list[int]
     ) -> tf.train.Example:
         return tf.train.Example(features=tf.train.Features(feature={
             "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
             "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
             "target_ids": tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
         }))
 
@@ -70,15 +72,18 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     test_writer = tf.io.TFRecordWriter(str(out / "test.tfrecord"))
 
     try:
+        has_ratings = "rating" in df.columns
         for _user_id, user_df in df.groupby("user_id"):
             sorted_df = user_df.sort_values("timestamp")
             seq = [item_map[asin] for asin in sorted_df["parent_asin"]]
             ts  = sorted_df["timestamp"].tolist()
+            rat = sorted_df["rating"].tolist() if has_ratings else [0] * len(seq)
 
             test_writer.write(
                 _make_eval_example(
                     _pad_left(seq[:-1], max_seq_len),
                     _pad_left(ts[:-1],  max_seq_len),
+                    _pad_left(rat[:-1], max_seq_len),
                     seq[-1],
                 ).SerializeToString()
             )
@@ -86,12 +91,14 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
                 _make_eval_example(
                     _pad_left(seq[:-2], max_seq_len),
                     _pad_left(ts[:-2],  max_seq_len),
+                    _pad_left(rat[:-2], max_seq_len),
                     seq[-2],
                 ).SerializeToString()
             )
             # Autoregressive training sequence: seq[:-2] has len >= 3 under 5-core
             train_seq = seq[:-2]
             train_ts  = ts[:-2]
+            train_rat = rat[:-2]
             if len(train_seq) >= 2:
                 for item_id in train_seq[1:]:
                     train_counts[item_id] += 1.0
@@ -99,6 +106,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
                     _make_train_example(
                         _pad_left(train_seq[:-1], max_seq_len),
                         _pad_left(train_ts[:-1],  max_seq_len),
+                        _pad_left(train_rat[:-1], max_seq_len),
                         _pad_left(train_seq[1:],  max_seq_len),
                     ).SerializeToString()
                 )

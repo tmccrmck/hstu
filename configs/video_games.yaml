@@ -14,6 +14,8 @@ model:
   learning_rate: 0.001
   use_timestamps: true
   use_item_metadata: true
+  use_ratings: true
+  use_title_embeddings: true
 
 training:
   batch_size: 128

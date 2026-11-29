@@ -75,6 +75,11 @@ def main(
         from hstu_rec.preprocess.metadata import load_item_metadata
         item_metadata = load_item_metadata(data_dir)
 
+    title_embeddings = None
+    if config.model.use_title_embeddings:
+        from hstu_rec.preprocess.metadata import load_title_embeddings
+        title_embeddings = load_title_embeddings(data_dir)
+
     model = build_model(
         vocab_size=vocab_size,
         max_sequence_length=config.model.max_sequence_length,
@@ -86,12 +91,16 @@ def main(
         num_sampled=config.training.num_sampled,
         use_timestamps=config.model.use_timestamps,
         item_metadata=item_metadata,
+        use_ratings=config.model.use_ratings,
+        title_embeddings=title_embeddings,
     )
 
     # Build weights by running a single dummy forward pass, then load checkpoint.
     dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}
     if config.model.use_timestamps:
         dummy["timestamps"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
+    if config.model.use_ratings:
+        dummy["ratings"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
     model(dummy, training=False)
     model.load_weights(model_path)
 

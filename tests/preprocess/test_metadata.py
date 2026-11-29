@@ -9,7 +9,9 @@ from hstu_rec.preprocess.metadata import (
     _parse_price,
     _price_to_bucket,
     load_item_metadata,
+    load_title_embeddings,
     write_item_metadata,
+    write_title_embeddings,
 )
 
 
@@ -66,3 +68,17 @@ def test_write_and_load_item_metadata(tmp_path):
     titles_df = pd.read_parquet(tmp_path / "item_titles.parquet")
     assert set(titles_df["parent_asin"]) == {"A1", "A2"}
     assert set(titles_df["title"]) == {"Zelda", "God of War"}
+
+    # Test title embedding writer + loader with a deterministic mock encoder
+    def _mock_encode(texts):
+        return np.ones((len(texts), 8), dtype=np.float32) * np.arange(1, len(texts) + 1)[:, None]
+
+    tstats = write_title_embeddings(tmp_path, encode_fn=_mock_encode)
+    assert tstats == {"encoded": 2, "vocab_size": 3, "emb_dim": 8}
+    embs = load_title_embeddings(tmp_path)
+    assert embs.shape == (4, 8)
+    assert embs.dtype == np.float32
+    np.testing.assert_allclose(embs[0], 0.0)  # padding
+    np.testing.assert_allclose(embs[3], 0.0)  # missing item
+    assert float(np.linalg.norm(embs[1])) > 0.0
+    assert float(np.linalg.norm(embs[2])) > 0.0

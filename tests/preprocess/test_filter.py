@@ -41,7 +41,7 @@ def sparse_jsonl(tmp_path, dense_jsonl):
 
 def test_filter_reviews_returns_dataframe_with_correct_columns(dense_jsonl):
     df = filter_reviews(str(dense_jsonl), min_interactions=5)
-    assert list(df.columns) == ["user_id", "parent_asin", "timestamp"]
+    assert list(df.columns) == ["user_id", "parent_asin", "timestamp", "rating"]
 
 
 def test_filter_reviews_passes_dense_dataset_unchanged(dense_jsonl):
@@ -102,3 +102,19 @@ def test_filter_reviews_normalises_millisecond_timestamps(tmp_path):
     assert df["timestamp"].min() == 1_700_000_000
     assert df["timestamp"].max() == 1_700_000_004
     assert df["timestamp"].max() < 2**31 - 1
+
+
+def test_filter_reviews_extracts_and_clamps_ratings(tmp_path):
+    rows = []
+    for u in range(5):
+        for i in range(5):
+            rows.append({
+                "user_id": f"u{u}",
+                "parent_asin": f"item{i}",
+                "timestamp": i,
+                "rating": float(i + 1),
+            })
+    path = tmp_path / "rated.jsonl"
+    _write_jsonl(path, rows)
+    df = filter_reviews(str(path), min_interactions=5)
+    assert set(df["rating"].unique()) == {1, 2, 3, 4, 5}

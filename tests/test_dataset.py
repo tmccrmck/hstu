@@ -38,6 +38,8 @@ def test_load_config_model_fields(video_games_config_path):
     assert config.model.learning_rate == pytest.approx(1e-3)
     assert config.model.use_timestamps is True
     assert config.model.use_item_metadata is True
+    assert config.model.use_ratings is True
+    assert config.model.use_title_embeddings is True
 
 
 def test_load_config_training_fields(video_games_config_path):

@@ -271,3 +271,36 @@ def test_build_model_with_item_metadata():
     assert logits.shape == (2, 11)
     # Padding column 0 must be masked to -1e9
     assert float(np.asarray(logits)[0, 0]) < -1e8
+
+
+@pytest.mark.slow
+def test_build_model_with_ratings_and_title_embeddings():
+    """Model with use_ratings=True and title_embeddings runs train & eval forward passes."""
+    import numpy as np
+    import tensorflow as tf
+    from hstu_rec.train import build_model
+
+    rng = np.random.default_rng(7)
+    title_embs = rng.normal(size=(11, 32)).astype(np.float32)
+    title_embs[0] = 0.0
+
+    model = build_model(
+        vocab_size=10,
+        max_sequence_length=5,
+        model_dim=16,
+        num_heads=2,
+        num_layers=1,
+        dropout=0.0,
+        learning_rate=1e-3,
+        num_sampled=8,
+        use_ratings=True,
+        title_embeddings=title_embs,
+    )
+    inputs = {
+        "input_ids": tf.constant([[0, 0, 1, 2, 3], [0, 4, 5, 6, 7]], dtype=tf.int32),
+        "ratings": tf.constant([[0, 0, 5, 4, 1], [0, 5, 5, 3, 2]], dtype=tf.int32),
+    }
+    assert model(inputs, training=True).shape == (2, 5, 16)
+    logits = model(inputs, training=False)
+    assert logits.shape == (2, 11)
+    assert float(np.asarray(logits)[0, 0]) < -1e8

@@ -35,5 +35,11 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
             f"Metadata matched {stats['matched']}/{stats['vocab_size']} items "
             f"({stats['num_categories']} categories, {stats['num_brands']} brands)"
         )
+        if config.model.use_title_embeddings:
+            tstats = _metadata.write_title_embeddings(output_dir)
+            print(
+                f"Encoded {tstats['encoded']}/{tstats['vocab_size']} item titles "
+                f"(dim={tstats['emb_dim']})"
+            )
 
     print(f"Preprocessing complete. Output written to {output_dir}")

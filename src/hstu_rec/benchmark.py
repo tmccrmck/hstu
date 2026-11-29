@@ -48,6 +48,7 @@ def benchmark(
         learning_rate=config.model.learning_rate,
         num_sampled=config.training.num_sampled,
         use_timestamps=config.model.use_timestamps,
+        use_ratings=config.model.use_ratings,
     )
 
     rng = np.random.default_rng(42)
@@ -57,6 +58,8 @@ def benchmark(
         x = {"input_ids": ids}
         if config.model.use_timestamps:
             x["timestamps"] = rng.integers(0, 10**9, size=(bs, seq_len), dtype=np.int32)
+        if config.model.use_ratings:
+            x["ratings"] = rng.integers(1, 6, size=(bs, seq_len), dtype=np.int32)
         y = rng.integers(1, vocab_size + 1, size=(bs, seq_len), dtype=np.int32)
         return x, y
 

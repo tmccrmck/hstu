@@ -178,6 +178,8 @@ def build_model(
     use_in_batch_negatives: bool = False,
     item_probs=None,
     item_metadata: dict | None = None,
+    use_ratings: bool = False,
+    title_embeddings=None,
 ) -> "keras.Model":
     """Build and compile the HSTU next-item prediction model.
 
@@ -217,35 +219,53 @@ def build_model(
     )
 
     class _ItemMetadataEncoder(keras.layers.Layer):
-        """Maps item IDs to projected metadata embeddings (category + brand + price)."""
+        """Maps item IDs to projected metadata and/or title semantic embeddings."""
 
-        def __init__(self, meta: dict, out_dim: int, **kwargs):
+        def __init__(self, meta: dict | None, title_embs, out_dim: int, **kwargs):
             super().__init__(**kwargs)
-            self._cat_ids = keras.ops.convert_to_tensor(meta["category_ids"], dtype="int32")
-            self._brand_ids = keras.ops.convert_to_tensor(meta["brand_ids"], dtype="int32")
-            self._price_buckets = keras.ops.convert_to_tensor(meta["price_buckets"], dtype="int32")
-            self.cat_emb = keras.layers.Embedding(
-                int(meta["num_categories"]), 16, name="cat_emb"
-            )
-            self.brand_emb = keras.layers.Embedding(
-                int(meta["num_brands"]), 16, name="brand_emb"
-            )
-            self.price_emb = keras.layers.Embedding(
-                int(meta["num_price_buckets"]), 8, name="price_emb"
-            )
-            self.proj = keras.layers.Dense(out_dim, use_bias=False, name="meta_proj")
+            self._has_meta = meta is not None
+            self._has_titles = title_embs is not None
+            if self._has_meta:
+                self._cat_ids = keras.ops.convert_to_tensor(meta["category_ids"], dtype="int32")
+                self._brand_ids = keras.ops.convert_to_tensor(meta["brand_ids"], dtype="int32")
+                self._price_buckets = keras.ops.convert_to_tensor(meta["price_buckets"], dtype="int32")
+                self.cat_emb = keras.layers.Embedding(
+                    int(meta["num_categories"]), 16, name="cat_emb"
+                )
+                self.brand_emb = keras.layers.Embedding(
+                    int(meta["num_brands"]), 16, name="brand_emb"
+                )
+                self.price_emb = keras.layers.Embedding(
+                    int(meta["num_price_buckets"]), 8, name="price_emb"
+                )
+                self.meta_proj = keras.layers.Dense(out_dim, use_bias=False, name="meta_proj")
+            if self._has_titles:
+                self._title_embs = keras.ops.convert_to_tensor(title_embs, dtype="float32")
+                self.title_proj = keras.layers.Dense(out_dim, use_bias=False, name="title_proj")
 
         def call(self, item_ids):
-            c = self.cat_emb(keras.ops.take(self._cat_ids, item_ids, axis=0))
-            b = self.brand_emb(keras.ops.take(self._brand_ids, item_ids, axis=0))
-            p = self.price_emb(keras.ops.take(self._price_buckets, item_ids, axis=0))
-            return self.proj(keras.ops.concatenate([c, b, p], axis=-1))
+            out = None
+            if self._has_meta:
+                c = self.cat_emb(keras.ops.take(self._cat_ids, item_ids, axis=0))
+                b = self.brand_emb(keras.ops.take(self._brand_ids, item_ids, axis=0))
+                p = self.price_emb(keras.ops.take(self._price_buckets, item_ids, axis=0))
+                out = self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1))
+            if self._has_titles:
+                t = self.title_proj(keras.ops.take(self._title_embs, item_ids, axis=0))
+                out = t if out is None else out + t
+            return out
 
         def full_table(self):
-            c = self.cat_emb(self._cat_ids)
-            b = self.brand_emb(self._brand_ids)
-            p = self.price_emb(self._price_buckets)
-            return self.proj(keras.ops.concatenate([c, b, p], axis=-1))
+            out = None
+            if self._has_meta:
+                c = self.cat_emb(self._cat_ids)
+                b = self.brand_emb(self._brand_ids)
+                p = self.price_emb(self._price_buckets)
+                out = self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1))
+            if self._has_titles:
+                t = self.title_proj(self._title_embs)
+                out = t if out is None else out + t
+            return out
 
     # Thin HSTU subclass fixing three upstream RecML issues:
     # 1. Forwards attention_bias to each HSTUBlock (upstream HSTU.call omits it).
@@ -273,11 +293,14 @@ def build_model(
             attention_mask=None,
             mask_positions=None,
             attention_bias=None,
+            action_embeddings=None,
             training=False,
         ):
             embeddings = self.item_embedding(inputs)
             if self._meta_encoder is not None:
                 embeddings = embeddings + self._meta_encoder(inputs)
+            if action_embeddings is not None:
+                embeddings = embeddings + action_embeddings
             if self._scale_by_sqrt_dim:
                 embeddings *= keras.ops.cast(
                     self._model_dim ** 0.5, keras.ops.dtype(embeddings)
@@ -316,8 +339,15 @@ def build_model(
             self._vocab_size = vocab_size
             self._model_dim = model_dim
             self.meta_encoder = (
-                _ItemMetadataEncoder(item_metadata, model_dim, name="item_metadata")
-                if item_metadata is not None
+                _ItemMetadataEncoder(
+                    item_metadata, title_embeddings, model_dim, name="item_metadata"
+                )
+                if (item_metadata is not None or title_embeddings is not None)
+                else None
+            )
+            self.rating_embedding = (
+                keras.layers.Embedding(6, model_dim, name="rating_embedding")
+                if use_ratings
                 else None
             )
             self.hstu = _TimestampHSTU(
@@ -378,10 +408,18 @@ def build_model(
                 timestamps = keras.ops.cast(inputs["timestamps"], "int32")
                 attention_bias = self.time_bias(timestamps)
 
+            action_embeddings = None
+            if self.rating_embedding is not None:
+                ratings = keras.ops.cast(inputs["ratings"], "int32")
+                # Zero out padding positions so padding tokens stay unaffected
+                mask_f = keras.ops.cast(keras.ops.expand_dims(padding_mask, -1), "float32")
+                action_embeddings = self.rating_embedding(ratings) * mask_f
+
             seq_out = self.hstu(
                 input_ids,
                 padding_mask=padding_mask,
                 attention_bias=attention_bias,
+                action_embeddings=action_embeddings,
                 training=training,
             )
             if training:
@@ -483,6 +521,11 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         from hstu_rec.preprocess.metadata import load_item_metadata
         item_metadata = load_item_metadata(data_dir)
 
+    title_embeddings = None
+    if config.model.use_title_embeddings:
+        from hstu_rec.preprocess.metadata import load_title_embeddings
+        title_embeddings = load_title_embeddings(data_dir)
+
     model = build_model(
         vocab_size=vocab_size,
         max_sequence_length=config.model.max_sequence_length,
@@ -497,6 +540,8 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         use_in_batch_negatives=config.training.use_in_batch_negatives,
         item_probs=item_probs,
         item_metadata=item_metadata,
+        use_ratings=config.model.use_ratings,
+        title_embeddings=title_embeddings,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()

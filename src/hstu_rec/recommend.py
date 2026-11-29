@@ -22,6 +22,8 @@ def recommend_ids(
     top_k: int = 10,
     timestamps: list[int] | None = None,
     use_timestamps: bool = False,
+    ratings: list[int] | None = None,
+    use_ratings: bool = False,
     exclude_seen: bool = True,
 ) -> list[tuple[int, float]]:
     """Return top-K ``(item_id, score)`` recommendations for a single user history."""
@@ -33,6 +35,9 @@ def recommend_ids(
     if use_timestamps:
         ts = timestamps if timestamps is not None else list(range(1, len(history_ids) + 1))
         inputs["timestamps"] = np.array([_pad_left(ts, max_sequence_length)], dtype=np.int32)
+    if use_ratings:
+        rat = ratings if ratings is not None else [5] * len(history_ids)
+        inputs["ratings"] = np.array([_pad_left(rat, max_sequence_length)], dtype=np.int32)
 
     logits = np.asarray(model(inputs, training=False))[0].copy()  # (vocab_size+1,)
     logits[0] = -1e9  # never recommend padding
@@ -99,6 +104,11 @@ def main(
         from hstu_rec.preprocess.metadata import load_item_metadata
         item_metadata = load_item_metadata(data_dir)
 
+    title_embeddings = None
+    if config.model.use_title_embeddings:
+        from hstu_rec.preprocess.metadata import load_title_embeddings
+        title_embeddings = load_title_embeddings(data_dir)
+
     model = build_model(
         vocab_size=vocab_size,
         max_sequence_length=config.model.max_sequence_length,
@@ -110,11 +120,15 @@ def main(
         num_sampled=config.training.num_sampled,
         use_timestamps=config.model.use_timestamps,
         item_metadata=item_metadata,
+        use_ratings=config.model.use_ratings,
+        title_embeddings=title_embeddings,
     )
 
     dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}
     if config.model.use_timestamps:
         dummy["timestamps"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
+    if config.model.use_ratings:
+        dummy["ratings"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
     model(dummy, training=False)
     model.load_weights(model_path)
 
@@ -124,6 +138,7 @@ def main(
         max_sequence_length=config.model.max_sequence_length,
         top_k=top_k,
         use_timestamps=config.model.use_timestamps,
+        use_ratings=config.model.use_ratings,
     )
 
     print(f"Top-{len(recs)} recommendations for {len(history_ids)} history item(s):")

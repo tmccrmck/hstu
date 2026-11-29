@@ -32,13 +32,16 @@ def filter_reviews(jsonl_path: str | Path, min_interactions: int) -> pd.DataFram
             # which overflows int32 in parse_tfrecord_fn. Normalise to Unix seconds.
             if ts > 10**11:
                 ts //= 1000
+            raw_rating = obj.get("rating")
+            rating = min(max(int(round(float(raw_rating))), 0), 5) if raw_rating is not None else 0
             rows.append({
                 "user_id": str(obj["user_id"]),
                 "parent_asin": str(obj["parent_asin"]),
                 "timestamp": ts,
+                "rating": rating,
             })
-    df = pd.DataFrame(rows, columns=["user_id", "parent_asin", "timestamp"])
-    df = df.astype({"user_id": object, "parent_asin": object, "timestamp": "int64"})
+    df = pd.DataFrame(rows, columns=["user_id", "parent_asin", "timestamp", "rating"])
+    df = df.astype({"user_id": object, "parent_asin": object, "timestamp": "int64", "rating": "int64"})
 
     while True:
         user_counts = df["user_id"].value_counts()

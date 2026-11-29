@@ -26,6 +26,8 @@ class ModelConfig:
     learning_rate: float
     use_timestamps: bool = False
     use_item_metadata: bool = False
+    use_ratings: bool = False
+    use_title_embeddings: bool = False
 
 
 @dataclasses.dataclass
@@ -96,6 +98,7 @@ def parse_tfrecord_fn(max_sequence_length: int, is_training: bool = False) -> Ca
     feature_spec = {
         "input_ids":  tf.io.FixedLenFeature([max_sequence_length], tf.int64),
         "timestamps": tf.io.FixedLenFeature([max_sequence_length], tf.int64),
+        "ratings":    tf.io.FixedLenFeature([max_sequence_length], tf.int64),
         target_key:   tf.io.FixedLenFeature(target_shape, tf.int64),
     }
 
@@ -103,11 +106,12 @@ def parse_tfrecord_fn(max_sequence_length: int, is_training: bool = False) -> Ca
         parsed = tf.io.parse_single_example(serialized, feature_spec)
         input_ids  = tf.cast(parsed["input_ids"],  tf.int32)
         timestamps = tf.cast(parsed["timestamps"], tf.int32)
+        ratings    = tf.cast(parsed["ratings"],    tf.int32)
         if is_training:
             target = tf.cast(parsed["target_ids"], tf.int32)
         else:
             target = tf.cast(tf.squeeze(parsed["target_id"], axis=0), tf.int32)
-        return {"input_ids": input_ids, "timestamps": timestamps}, target
+        return {"input_ids": input_ids, "timestamps": timestamps, "ratings": ratings}, target
 
     return _parse
 

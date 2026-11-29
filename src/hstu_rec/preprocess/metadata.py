@@ -159,3 +159,71 @@ def load_item_metadata(data_dir: str | Path) -> dict[str, np.ndarray | int]:
         "num_brands": int(data["num_brands"]),
         "num_price_buckets": int(data["num_price_buckets"]),
     }
+
+
+def write_title_embeddings(
+    output_dir: str | Path,
+    model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+    batch_size: int = 256,
+    encode_fn=None,
+) -> dict[str, int]:
+    """Encode item titles from ``item_titles.parquet`` into ``item_title_embs.npy``.
+
+    Saves a ``(vocab_size + 1, emb_dim)`` ``float16`` array aligned to item IDs
+    (row 0 and items without titles are zero vectors).
+
+    Args:
+        output_dir: Directory containing ``item_titles.parquet`` and ``vocab_size.txt``.
+        model_name: HuggingFace / sentence-transformers model name.
+        batch_size: Encoding batch size.
+        encode_fn: Optional ``(list[str]) -> np.ndarray`` override (for unit tests).
+
+    Returns:
+        Summary dict with ``encoded``, ``vocab_size``, ``emb_dim``.
+    """
+    out = Path(output_dir)
+    vocab_size = int((out / "vocab_size.txt").read_text().strip())
+    titles_path = out / "item_titles.parquet"
+    if not titles_path.exists():
+        raise FileNotFoundError(
+            f"item_titles.parquet not found in {output_dir}. Run write_item_metadata first."
+        )
+
+    tdf = pd.read_parquet(titles_path)
+    tdf = tdf[tdf["title"].astype(str).str.strip() != ""]
+    item_ids = tdf["item_id"].astype(int).tolist()
+    texts = tdf["title"].astype(str).tolist()
+
+    if encode_fn is None:
+        from sentence_transformers import SentenceTransformer
+
+        st_model = SentenceTransformer(model_name)
+        vecs = st_model.encode(
+            texts,
+            batch_size=batch_size,
+            show_progress_bar=True,
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+        )
+    else:
+        vecs = np.asarray(encode_fn(texts), dtype=np.float32)
+
+    emb_dim = int(vecs.shape[1]) if len(vecs) > 0 else 384
+    table = np.zeros((vocab_size + 1, emb_dim), dtype=np.float16)
+    for idx, item_id in enumerate(item_ids):
+        if 0 < item_id <= vocab_size:
+            table[item_id] = vecs[idx].astype(np.float16)
+
+    np.save(out / "item_title_embs.npy", table)
+    return {"encoded": len(item_ids), "vocab_size": vocab_size, "emb_dim": emb_dim}
+
+
+def load_title_embeddings(data_dir: str | Path) -> np.ndarray:
+    """Load ``item_title_embs.npy`` as float32 ``(vocab_size + 1, emb_dim)``."""
+    path = Path(data_dir) / "item_title_embs.npy"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"item_title_embs.npy not found in {data_dir}. "
+            "Set model.use_title_embeddings: true and re-run preprocess."
+        )
+    return np.load(path).astype(np.float32)
