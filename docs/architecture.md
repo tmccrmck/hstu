@@ -59,13 +59,13 @@ Google Maps state(s) review-*_10.json.gz + meta-*.json.gz
 
 ### Training Path (All-Position Causal Sampled Softmax)
 - `HSTURecommender.call(training=True)` returns L2-normalized representations at all positions `(B, L, D)`.
-- `sampled_softmax_loss` flattens to `(B*L, D)`, masks padding targets (`target == 0`), and computes temperature-scaled cosine logits (`tau = 0.05`) over:
+- `sampled_softmax_loss` flattens to `(B*L, D)`, masks padding targets (`target == 0`), and computes cosine logits scaled by a **learnable temperature `tau`** (initialized at `0.05`, clamped to `[0.01, 0.2]` in `float32`) over:
   1. The true next POI (index 0)
   2. `num_sampled` statewide uniform negatives (`1..V`, skipping padding `0`)
   3. **Log-Q popularity-corrected in-batch negatives** (rightmost target per sequence, corrected by `-log(p_i * (V - 1))`)
   4. **`num_geo_negatives` hard geo-local negatives** sampled per position from the precomputed 64-NN KD-tree
 - **`CandidateDistanceBias`:** Adds two learned 32-bucket Haversine logit curves — distance from the **anchor (last visited) place** and distance from the **causal user prefix centroid** — to both positive and negative logits.
-- Compiled with `AdamW(weight_decay=1e-2)` and `CosineDecay` (5% linear warmup → 10% floor).
+- Compiled with `AdamW(weight_decay=1e-2)`, `CosineDecay` (5% linear warmup → 10% floor), optional `mixed_float16` (HSTU blocks in `float16`, cosine logits/loss in `float32`), and automatic multi-GPU **`DataParallel`** when >1 GPU is visible.
 
 ### Eval / Inference Path
 - `HSTURecommender.call(training=False)` extracts `LastNonPaddingToken`, projects `l2_norm(user_emb) @ l2_norm(full_embedding_table).T / 0.05`, adds `CandidateDistanceBias` (last-place + full-history user centroid), and masks padding column `0` to `-1e9`.
