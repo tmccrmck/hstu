@@ -2,221 +2,88 @@
 
 ## Overview
 
-Sequential next-item recommender built on Google's HSTU (Hierarchical Sequential Transduction Units) from [Actions Speak Louder than Words](https://arxiv.org/abs/2402.17152). Given a user's interaction history, the model predicts which item they will interact with next.
+Spatio-temporal next-place (POI) recommender built on Google's HSTU (Hierarchical Sequential Transduction Units) from [Actions Speak Louder than Words](https://arxiv.org/abs/2402.17152), targeting [UCSD Google Local Data (Google Maps)](https://mcauleylab.ucsd.edu/) from single states up to all 51 US states.
 
-## Data pipeline
+Secondary loaders for Amazon Reviews 2023 (`filter.py`) and MovieLens-1M/20M (`movielens.py`) share the same downstream TFRecord, training, evaluation, and recommendation pipeline.
+
+## Data Pipeline
 
 ```
-Amazon Reviews JSONL.gz
+Google Maps state(s) review-*_10.json.gz + meta-*.json.gz
         │
         ▼
-   download.py          HTTP download + decompress; skips if cached
+  google_maps.py     Stream directly from .json.gz into compact int32/int8 NumPy arrays
+                     (~17 B/row; supports states: ["ALL"] for all 51 US states)
+                     Vectorized np.bincount iterative k-core filtering
         │
         ▼
-   filter.py            Iterative 5-core: remove users/items with
-                        fewer than min_interactions until convergence
+  tfrecords.py       NumPy-native np.lexsort((t, u)) → leave-last-out split:
+                       test  → seq[:-1]  → target = seq[-1]
+                       val   → seq[:-2]  → target = seq[-2]
+                       train → single autoregressive sequence per user:
+                               input_ids = seq[:-3], target_ids = seq[1:-2]
+                     Writes sharded train-000..N.tfrecord, val/test.tfrecord,
+                     item_map.parquet, vocab_size.txt, item_probs.npy
         │
         ▼
-   tfrecords.py         Leave-last-out split per user:
-                          test  → seq[-1]          as target
-                          val   → seq[-2]          as target
-                          train → seq[j] for j in range(1, L-2) as targets
-                        Writes train/val/test.tfrecord + item_map.parquet + vocab_size.txt
+  google_maps.py +   Extracts category, ~1 km geo cell, price tier, (lat, lon),
+  metadata.py        3D unit-sphere KD-tree 64 nearest geo neighbors, MISC tags,
+                     and 384-dim float16 all-MiniLM-L6-v2 place description embeddings
         │
         ▼
-   TFRecordDataFactory  tf.data pipeline: parse → (optionally shuffle+repeat)
-                        → batch → prefetch
+  TFRecordDataFactory  tf.data pipeline: list_files glob (train-*.tfrecord) → parse
+                       → (train: shuffle + repeat + drop_remainder) → batch → prefetch
 ```
 
-**TFRecord schema** (per example):
+**TFRecord schema:**
 
-| Field        | Type          | Shape          | Notes                                      |
-|--------------|---------------|----------------|--------------------------------------------|
-| `input_ids`  | int64         | `[seq_len]`    | Left-zero-padded item IDs                  |
-| `timestamps` | int64         | `[seq_len]`    | Left-zero-padded Unix timestamps (seconds) |
-| `target_id`  | int64         | `[1]`          | Next item to predict                       |
+| Field        | Type  | Shape       | Notes                                                     |
+|--------------|-------|-------------|-----------------------------------------------------------|
+| `input_ids`  | int64 | `[seq_len]` | Left-zero-padded POI IDs (`0` = padding, `1..V` = places) |
+| `timestamps` | int64 | `[seq_len]` | Left-zero-padded Unix timestamps (seconds, int32-safe)    |
+| `ratings`    | int64 | `[seq_len]` | Left-zero-padded star ratings (`0` = missing, `1..5`)     |
+| `target_ids` | int64 | `[seq_len]` | Train only: shifted next-item IDs for all-position loss   |
+| `target_id`  | int64 | `[1]`       | Val/test only: single leave-last-out next POI             |
 
-Item IDs: `0` = padding, real items `1..vocab_size`. The embedding table has `vocab_size + 1` rows to accommodate the padding token.
+## Model (`layers.py`, `losses.py`, `model.py`)
 
-`timestamps` are always written and parsed regardless of `use_timestamps`. This means preprocessing only needs to run once; flipping the flag in the config does not require regenerating TFRecords.
+### Input & Item Representations
+- **Tied item embedding (`tie_weights=True`):** Overrides upstream RecML's `tie_weights=False` in `TimestampHSTU` to avoid allocating an unused 2× `reverse_embeddings` table.
+- **`ItemMetadataEncoder`:** Adds projected category/geo-cell/price embeddings + **12-octave continuous Fourier `(lat, lon)`** features (`float16`, spanning ~40,000 km down to ~100 m) + frozen `float16` **MiniLM place description embeddings** (`"Name — Categories (rating, price). MISC tags. Description"`). Evaluated O(`num_sampled`) during training.
+- **Action & periodic time conditioning (input sequence only):** Learned star-rating embeddings (`1★–5★`) + `hour_of_day` (`0..23`) + `day_of_week` (`0..6`) embeddings, masked to zero on padding positions.
 
-## Model
+### Spatio-Temporal Attention Biases
+- **`RelativeBucketedTimeAndPositionBasedBias`:** Log-bucketed pairwise time deltas `(B, L, L)`.
+- **`RelativeSpatialDistanceBias`:** Log2-bucketed pairwise Haversine distance `(B, L, L)` between visited places.
+- **`TimestampHSTU`:** Subclass of RecML's `HSTU` that fixes three upstream issues: (1) forwards `attention_bias` to each `HSTUBlock`, (2) removes the duplicate pre-block `self.final_norm` call, and (3) sets `tie_weights=True`.
 
-The forward pass has two modes that share all weights but differ in what they compute.
+### Training Path (All-Position Causal Sampled Softmax)
+- `HSTURecommender.call(training=True)` returns L2-normalized representations at all positions `(B, L, D)`.
+- `sampled_softmax_loss` flattens to `(B*L, D)`, masks padding targets (`target == 0`), and computes temperature-scaled cosine logits (`tau = 0.05`) over:
+  1. The true next POI (index 0)
+  2. `num_sampled` statewide uniform negatives (`1..V`, skipping padding `0`)
+  3. **Log-Q popularity-corrected in-batch negatives** (rightmost target per sequence, corrected by `-log(p_i * (V - 1))`)
+  4. **`num_geo_negatives` hard geo-local negatives** sampled per position from the precomputed 64-NN KD-tree
+- **`CandidateDistanceBias`:** Adds two learned 32-bucket Haversine logit curves — distance from the **anchor (last visited) place** and distance from the **causal user prefix centroid** — to both positive and negative logits.
+- Compiled with `AdamW(weight_decay=1e-2)` and `CosineDecay` (5% linear warmup → 10% floor).
 
-### Training path (sampled softmax)
+### Eval / Inference Path
+- `HSTURecommender.call(training=False)` extracts `LastNonPaddingToken`, projects `l2_norm(user_emb) @ l2_norm(full_embedding_table).T / 0.05`, adds `CandidateDistanceBias` (last-place + full-history user centroid), and masks padding column `0` to `-1e9`.
+- `evaluate.py` runs JIT-compiled `model.evaluate()` for full-catalogue **HR@10** and **NDCG@10** (`metrics.py`, backend-agnostic `keras.ops`).
 
-```
-input_ids  (batch, seq_len)
-timestamps (batch, seq_len)  ← only when use_timestamps=True
-     │
-     ▼
-[RelativeBucketedTimeAndPositionBasedBias]   log-bucketed pairwise time deltas
-     │  → attention_bias (batch, seq_len, seq_len)   (skipped when use_timestamps=False)
-     │
-     ▼
-  _TimestampHSTU (RecML HSTU subclass)        vocab_size+1 × model_dim tied embedding
-     │  num_layers × HSTUBlock                causal pointwise attention + optional time bias
-     │  add_head=False                         keeps model_dim representation
-     ▼
-sequence embeddings  (batch, seq_len, model_dim)
-     │
-     ▼
-LastNonPaddingToken                 gather slice at last non-zero input position
-     │
-     ▼
-user embedding  (batch, model_dim)
-     │
-     ▼
-_sampled_softmax_loss               sample num_sampled negatives uniformly;
-                                    compute logits for {true_item} ∪ {negatives};
-                                    cross-entropy with true item at index 0
-```
+## Known Issues in Upstream RecML (`vendor/RecML/recml/layers/keras/hstu.py`)
 
-Cost: O(`num_sampled × model_dim`) per step instead of O(`vocab_size × model_dim`).
+Worked around locally in `TimestampHSTU` ([layers.py](file:///Users/trent/Workspace/hstu/src/hstu_rec/layers.py)):
+1. **`self.final_norm` called twice (lines 601 and 616)** — pre-block call omitted in `TimestampHSTU`.
+2. **`HSTU.call()` does not forward `attention_bias`** — forwarded in `TimestampHSTU`.
+3. **`tie_weights=False` hardcoded on `ReversibleEmbedding` (line 527)** — overridden to `tie_weights=True` in `TimestampHSTU`.
 
-### Eval / inference path (full logits)
+## Scaling to All 51 US States (~2.5M POIs, ~250M Reviews)
 
-```
-input_ids  (batch, seq_len)
-timestamps (batch, seq_len)  ← only when use_timestamps=True
-     │
-     ▼
-  _TimestampHSTU  (same weights, add_head=False)
-     │
-     ▼
-sequence embeddings  (batch, seq_len, model_dim)
-     │
-     ▼
-LastNonPaddingToken
-     │
-     ▼
-user embedding  (batch, model_dim)
-     │
-     ▼
-user_emb @ embedding_table.T        full tied-embedding projection
-     │
-     ▼
-item logits  (batch, vocab_size+1)
-     │
-     ▼
-NDCG@10 / HR@10                     ranked against the full catalogue
-```
-
-**Key design choices:**
-
-- **Tied embeddings (`add_head=False`, `tie_weights=True` + manual projection):** `_TimestampHSTU` overrides upstream `HSTU`'s `tie_weights=False` with `tie_weights=True` to avoid allocating an unused `reverse_embeddings` table, halving embedding memory. With `add_head=False` we control *when* the projection runs — only during eval — which enables sampled softmax during training.
-- **L2-normalized cosine similarity + temperature (`tau=0.05`):** Both user and item embeddings are L2-normalized before computing dot products (`cos(u, v) / 0.05`) in training and evaluation, preventing embedding-norm drift. Column `0` (padding) is masked to `-1e9` in eval logits so padding is never ranked in top-K.
-- **Positional & timestamp encodings:** `max_positions=max_sequence_length` enables learned positional embeddings in `_TimestampHSTU`. When `use_timestamps: true`, `RelativeBucketedTimeAndPositionBasedBias` also adds log-bucketed pairwise time deltas as an additive attention bias (Amazon Reviews 2023 millisecond timestamps are normalised to Unix seconds in `filter.py` to avoid `int32` overflow).
-- **Sampled softmax + AdamW:** `num_sampled` negatives are drawn uniformly from real item IDs (`1..vocab_size`, skipping padding `0`) with accidental positive hits masked to `-1e9`, trained with `AdamW(weight_decay=1e-4)` and a JAX-safe `keras.random.SeedGenerator`. Configured via `training.num_sampled` in the YAML.
-- **Causal (lower-triangular) attention mask**: generated from the padding mask so future positions can't attend to padding, and the model is autoregressive over the sequence.
-- **Left-zero-padding**: each training example is a prefix of the user's history. Padding on the left means the model always sees the most recent context in the rightmost positions, which matters for the causal mask.
-- **Leave-last-out**: standard evaluation protocol for sequential recommendation. Val and test each get exactly one example per user; training gets all intermediate positions.
-
-## Known issues in upstream RecML HSTU (`vendor/RecML/recml/layers/keras/hstu.py`)
-
-These are bugs in the upstream code that we work around or accept for now. If we fork RecML in the future, these should be the first fixes.
-
-1. **`self.final_norm` is applied twice in `HSTU.call()` (lines 601 and 616).** The same `LayerNormalization` layer — one set of gamma/beta weights — is called both before the decoder block loop and after it. Those two points see completely different activation distributions (raw embeddings vs. post-attention outputs), so the shared weights receive conflicting gradient signals during training. Each `HSTUBlock` already applies its own `_input_layer_norm` internally, making the pre-block call redundant as well as harmful. **Local workaround:** `_TimestampHSTU.call()` in `train.py` omits the pre-block `self.final_norm` call and keeps only the post-block norm. Should still be fixed upstream if we fork RecML.
-
-2. **`HSTU.call()` does not accept or forward `attention_bias` to decoder blocks.** `HSTUBlock.call()` supports an `attention_bias` parameter, and the same file ships `RelativeBucketedTimeAndPositionBasedBias` to produce one, but `HSTU.call()` never wires them together. We work around this with `_TimestampHSTU` in `train.py`, a thin subclass that copy-pastes the entire `HSTU.call()` forward logic to add `attention_bias` forwarding. **Fix:** add `attention_bias` to `HSTU.call()`'s signature and pass it to each block. Only affects `use_timestamps: true` — with the default `false`, `attention_bias` is `None` and the missing forwarding is a no-op.
-
-## Evaluation
-
-- **HR@10** (Hit Rate at 10): fraction of users where the true next item appears in the top-10 predicted items.
-- **NDCG@10** (Normalised Discounted Cumulative Gain at 10): ranks the true item within the top-10 and discounts by position. Computed by `NDCGAtK` in `metrics.py`. Used as the checkpoint monitor during training.
-
-Both metrics are computed over the full item catalogue (not sampled negatives), which is standard but expensive at very large vocab sizes — see scaling notes below.
-
-## Configuration
-
-All hyperparameters live in YAML under `configs/`. No code changes are needed to switch datasets.
-
-```yaml
-dataset:
-  name: video_games
-  review_url: "..."
-  min_interactions: 5
-
-model:
-  vocab_size: null        # filled from vocab_size.txt at train time
-  max_sequence_length: 50
-  model_dim: 64
-  num_heads: 4
-  num_layers: 4
-  dropout: 0.5
-  learning_rate: 1e-3
-  use_timestamps: false   # set true to add time-bucketed attention bias
-
-training:
-  batch_size: 128
-  train_steps: 10000
-  steps_per_eval: 500
-  steps_per_loop: 100
-  model_dir: runs/video_games
-  num_sampled: 1000   # negatives per training step
-```
-
----
-
-## Scaling to larger datasets
-
-The current setup works well for Video Games (~500k reviews after filtering). The Books dataset is roughly 10× larger and exposes several bottlenecks. Here is where they appear and what to do about them.
-
-### 1. GPU / accelerator
-
-**Bottleneck:** `jax[cpu]` is fine for development but is far too slow for training at scale.
-
-**Fix:** On RunPod or any CUDA machine:
-1. In `pyproject.toml`, change `jax[cpu]` → `jax[cuda12]` (or `jax[tpu]` for TPUs).
-2. Run `uv sync`.
-3. Set `KERAS_BACKEND=jax` (already in `.env`).
-
-No code changes required — Keras abstracts the backend.
-
-### 2. Vocabulary size and softmax cost
-
-**Bottleneck:** Full-softmax cross-entropy over `vocab_size+1` logits is O(vocab_size) per example. Books has ~3M unique items after filtering.
-
-**Training is already solved:** sampled softmax is implemented. Set `num_sampled` in the YAML (10 000 is a reasonable default for Books). The per-step cost drops from O(vocab_size) to O(num_sampled), typically 100–300× cheaper for a 3M-item catalogue.
-
-**Remaining eval bottleneck:** NDCG@10 still scores all items during validation. For very large catalogues:
-- **Approximate nearest-neighbour retrieval**: use FAISS or ScaNN to retrieve the top-1000 candidates via ANN search against pre-computed item embeddings, then compute NDCG@10 over candidates only. Eval becomes approximate but runs in sub-second per batch.
-- **In-batch negatives** (alternative training approach): treat other items in the batch as negatives — free negatives, no sampling needed, but limited to `batch_size` candidates per step.
-
-### 3. Preprocessing memory
-
-**Bottleneck:** `filter.py` loads the entire filtered DataFrame into RAM. Books JSONL is ~8 GB uncompressed; iterative 5-core on that can exceed 16 GB peak.
-
-**Fix:** Process in chunks using `pandas.read_json(..., lines=True, chunksize=...)` or switch to Polars (lazy evaluation). Alternatively, run preprocessing on a cloud instance (even a small CPU VM with 32 GB RAM is cheap) and store the TFRecords in GCS/S3.
-
-### 4. TFRecord sharding
-
-**Bottleneck:** A single `train.tfrecord` file becomes a throughput bottleneck; `tf.data` can't parallelise reads across a single file.
-
-**Fix:** Shard into N files (e.g. N = 128 or 256). Change the writer in `tfrecords.py` to round-robin across shards, then update `TFRecordDataFactory.path` to a glob pattern like `{data_dir}/train-*.tfrecord`. `tf.data.TFRecordDataset` and `list_files(..., shuffle=True)` handle the rest.
-
-### 5. Sequence length
-
-**Bottleneck:** Long-tail users in Books can have thousands of interactions. `max_sequence_length=50` truncates them; longer sequences improve accuracy but increase memory quadratically with HSTU's attention.
-
-**Options:**
-- Increase `max_sequence_length` (256–512) if GPU memory allows; HSTU's pointwise attention is more memory-efficient than standard softmax attention, so this is feasible.
-- For very long sequences, apply HSTU's sliding-window or chunked attention variant (the RecML `hstu_ops.py` has causal block-sparse implementations).
-
-### 6. Multi-GPU / multi-host training
-
-**Bottleneck:** Single-device training won't utilise multi-GPU RunPod instances.
-
-**Fix:** JAX has first-class data-parallel sharding via `jax.sharding`. The RecML `jax_trainer.py` already wires up `PartitionSpec`-based model parallelism; swap from `keras_trainer.py` to `jax_trainer.py` and configure a `Mesh`. No model code changes needed — just trainer config.
-
-### Summary table
-
-| Scale            | Key change                                           |
-|------------------|------------------------------------------------------|
-| ~1M items        | `jax[cuda12]`, single GPU                           |
-| ~3M items        | Tune `num_sampled` (already implemented); ANN eval  |
-| >8 GB raw data   | Chunk-based preprocessing or cloud VM               |
-| Large throughput | Shard TFRecords (128–256 shards)                    |
-| Long sequences   | Increase `max_sequence_length` or chunked attn      |
-| Multi-GPU        | JAX `jax_trainer.py` + device mesh                  |
+| Component | Status | Notes |
+| --- | --- | --- |
+| Multi-state streaming ingestion | Implemented | `states: ["ALL"]` in `configs/gmaps_us.yaml`, ~17 B/row in `int32`/`int8` |
+| Sharded TFRecords | Implemented | `write_tfrecords_from_arrays(..., num_train_shards=64)` via `np.lexsort` |
+| `float16` frozen metadata tables | Implemented | Halves `title_embs` + Fourier geo VRAM (~1.9 GB at 2.5M POIs) |
+| Eval at 2.5M+ POIs | Future work | Replace exact full-vocab matmul with FAISS ANN or geo-radius candidate filtering |
+| Model-parallel item embedding (>50M POIs) | Design doc | See [docs/model-parallel-embedding.md](model-parallel-embedding.md) |
