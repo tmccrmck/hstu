@@ -10,7 +10,7 @@ model:
   model_dim: 128
   num_heads: 4
   num_layers: 4
-  dropout: 0.2
+  dropout: 0.4
   learning_rate: 0.001
   use_timestamps: true
   use_item_metadata: true
@@ -19,7 +19,7 @@ model:
 
 training:
   batch_size: 128
-  train_steps: 15000
+  train_steps: 7500
   steps_per_eval: 250
   steps_per_loop: 150
   model_dir: runs/video_games

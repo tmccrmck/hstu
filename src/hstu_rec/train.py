@@ -482,7 +482,7 @@ def build_model(
     model = HSTURecommender()
     model.compile(
         optimizer=keras.optimizers.AdamW(
-            learning_rate=lr_schedule, weight_decay=1e-4
+            learning_rate=lr_schedule, weight_decay=1e-2
         )
     )
     return model
