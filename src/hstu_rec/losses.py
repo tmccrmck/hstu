@@ -130,6 +130,14 @@ def sampled_softmax_loss(
             geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
                 flat_anchors, geo_neg_ids, clat=clat, clon=clon, cv=cv
             )
+        # Log-Q importance-sampling correction relative to uniform prior 1/(V-1):
+        # each geo draw has q_geo = 1/k_pool, so subtract log((V-1) / k_pool)
+        # to avoid biasing nearby POIs downward at full-catalogue eval time.
+        num_real = keras.ops.cast(vocab_size - 1, "float32")
+        k_pool_f = keras.ops.cast(keras.ops.maximum(k_pool, 1), "float32")
+        log_q_geo = keras.ops.log(keras.ops.maximum(num_real / k_pool_f, 1.0))
+        geo_neg_logits = geo_neg_logits - log_q_geo
+
         geo_invalid = keras.ops.logical_or(
             keras.ops.equal(geo_neg_ids, 0),
             keras.ops.equal(geo_neg_ids, keras.ops.expand_dims(flat_targets, axis=1)),

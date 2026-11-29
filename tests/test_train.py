@@ -360,3 +360,42 @@ def test_build_model_with_spatial_bias_and_periodic_time():
     logits = model(inputs, training=False)
     assert logits.shape == (2, 11)
     assert float(np.asarray(logits)[0, 0]) < -1e8
+
+
+@pytest.mark.slow
+def test_geo_negatives_apply_log_q_correction():
+    """Large vocab_size >> k_pool should downweight geo_neg_logits via log((V-1)/K)."""
+    from hstu_rec.losses import sampled_softmax_loss
+
+    # Identical embeddings for all items so cosine similarity = 1.0 everywhere
+    vocab_size = 10_001
+    emb_table = np.ones((vocab_size, 8), dtype=np.float32)
+    user_emb = np.ones((2, 8), dtype=np.float32) / np.sqrt(8.0)
+    targets = np.array([1, 2], dtype=np.int32)
+    anchors = np.array([3, 4], dtype=np.int32)
+    # 4-NN pool (K=4), vocab_size-1=10000 => log_q_geo = log(2500) ≈ 7.82
+    geo_neighbors = np.tile(np.array([5, 6, 7, 8], dtype=np.int32), (vocab_size, 1))
+
+    loss_no_geo = float(np.asarray(sampled_softmax_loss(
+        emb_table=emb_table,
+        user_emb=user_emb,
+        targets=targets,
+        num_sampled=10,
+        seed=0,
+        temperature=1.0,
+        anchor_ids=anchors,
+    )))
+    loss_with_geo = float(np.asarray(sampled_softmax_loss(
+        emb_table=emb_table,
+        user_emb=user_emb,
+        targets=targets,
+        num_sampled=10,
+        seed=0,
+        temperature=1.0,
+        anchor_ids=anchors,
+        geo_neighbors=geo_neighbors,
+        num_geo_negatives=4,
+    )))
+    # Without log_q_geo, 4 equal-logit negatives would increase loss by ~log(15/11) ≈ 0.31;
+    # with log_q_geo = log(2500), each geo neg contributes only 1/2500 as much (< 0.005).
+    assert abs(loss_with_geo - loss_no_geo) < 0.01
