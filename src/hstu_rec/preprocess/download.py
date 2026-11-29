@@ -22,9 +22,14 @@ def download(url: str, output_dir: str | Path) -> Path:
         Path to the decompressed .jsonl file.
     """
     filename_gz = Path(urlparse(url).path).name
-    filename_jsonl = filename_gz.replace(".jsonl.gz", ".jsonl")
+    if filename_gz.endswith(".jsonl.gz"):
+        filename_out = filename_gz.replace(".jsonl.gz", ".jsonl")
+    elif filename_gz.endswith(".json.gz"):
+        filename_out = filename_gz.replace(".json.gz", ".json")
+    else:
+        filename_out = filename_gz.removesuffix(".gz")
     cache_dir = Path(output_dir) / "cache"
-    jsonl_path = cache_dir / filename_jsonl
+    jsonl_path = cache_dir / filename_out
 
     if jsonl_path.exists():
         print(f"Cache hit: {jsonl_path}")

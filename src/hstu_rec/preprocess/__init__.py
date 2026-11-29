@@ -5,6 +5,7 @@ import argparse
 from hstu_rec.dataset import load_config
 from hstu_rec.preprocess import download as _download
 from hstu_rec.preprocess import filter as _filter
+from hstu_rec.preprocess import google_maps as _google_maps
 from hstu_rec.preprocess import metadata as _metadata
 from hstu_rec.preprocess import movielens as _movielens
 from hstu_rec.preprocess import tfrecords as _tfrecords
@@ -60,6 +61,26 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
                 tstats = _metadata.write_title_embeddings(output_dir)
                 print(
                     f"Encoded {tstats['encoded']}/{tstats['vocab_size']} item titles "
+                    f"(dim={tstats['emb_dim']})"
+                )
+    elif fmt == "google_maps":
+        json_path = _download.download(config.dataset.review_url, output_dir)
+        df = _google_maps.load_google_maps_reviews(
+            json_path, min_interactions=config.dataset.min_interactions
+        )
+        _tfrecords.write_tfrecords(df, config.model.max_sequence_length, output_dir)
+
+        if config.dataset.meta_url:
+            meta_path = _download.download(config.dataset.meta_url, output_dir)
+            stats = _google_maps.write_google_maps_metadata(meta_path, output_dir)
+            print(
+                f"Google Maps metadata matched {stats['matched']}/{stats['vocab_size']} places "
+                f"({stats['num_categories']} categories, {stats['num_geo_cells']} geo cells)"
+            )
+            if config.model.use_title_embeddings:
+                tstats = _metadata.write_title_embeddings(output_dir)
+                print(
+                    f"Encoded {tstats['encoded']}/{tstats['vocab_size']} place descriptions "
                     f"(dim={tstats['emb_dim']})"
                 )
     else:
