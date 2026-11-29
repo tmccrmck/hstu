@@ -79,5 +79,17 @@ uv run pytest
 uv run pytest -m ""
 ```
 
+## Kaggle Workflow (2-Stage Preprocess → Multi-GPU Train)
+
+To avoid re-downloading and re-encoding 158k MiniLM place descriptions on every run, preprocessing and training are split into two versioned Kaggle kernels under `kaggle/`:
+
+```bash
+# Stage 1 (run once per dataset): preprocess + save artifacts as Kaggle kernel output
+kaggle kernels push -p kaggle/gmaps_ny_preprocess
+
+# Stage 2 (iterate freely): mounts Stage 1 output and trains on both T4 GPUs via DataParallel
+kaggle kernels push -p kaggle/gmaps_ny_train
+```
+
 ## Architecture & Scaling
 See [docs/architecture.md](docs/architecture.md) for architecture details and scaling notes.

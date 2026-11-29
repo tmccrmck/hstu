@@ -1,0 +1,17 @@
+{
+  "id": "trentmccormick/hstu-rec-gmaps-ny-train",
+  "title": "HSTU Rec GMaps NY Train",
+  "code_file": "run_train.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "trentmccormick/hstu-rec-gmaps-ny-preprocess"
+  ],
+  "model_sources": []
+}

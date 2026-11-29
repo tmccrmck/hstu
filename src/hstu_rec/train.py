@@ -42,6 +42,17 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
 
     config = load_config(config_path)
 
+    # Auto-enable data-parallel sharding across all visible GPUs on JAX backend
+    try:
+        devices = keras.distribution.list_devices()
+        if len(devices) > 1:
+            keras.distribution.set_distribution(
+                keras.distribution.DataParallel(devices=devices)
+            )
+            print(f"Enabled DataParallel across {len(devices)} devices: {devices}")
+    except Exception as exc:
+        print(f"DataParallel skipped ({exc}); using default single-device placement.")
+
     vocab_size_path = Path(data_dir) / "vocab_size.txt"
     if not vocab_size_path.exists():
         raise FileNotFoundError(
