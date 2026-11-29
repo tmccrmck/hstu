@@ -223,3 +223,51 @@ def test_sampled_softmax_loss_finite_and_masks_hits():
     seq_loss_val = float(keras.ops.convert_to_numpy(seq_loss))
     assert np.isfinite(seq_loss_val)
     assert seq_loss_val > 0.0
+
+    # Test in-batch negatives + log-Q popularity correction
+    item_probs = np.zeros(20, dtype="float32")
+    item_probs[1:] = 1.0 / 19.0
+    ib_loss = _sampled_softmax_loss(
+        emb_table, seq_emb, seq_targets, num_sampled=10,
+        use_in_batch_negatives=True,
+        item_probs=keras.ops.convert_to_tensor(item_probs),
+    )
+    ib_loss_val = float(keras.ops.convert_to_numpy(ib_loss))
+    assert np.isfinite(ib_loss_val)
+    assert ib_loss_val > 0.0
+
+
+@pytest.mark.slow
+def test_build_model_with_item_metadata():
+    """Model with item_metadata fuses category/brand/price in both train and eval."""
+    import numpy as np
+    import tensorflow as tf
+    from hstu_rec.train import build_model
+
+    meta = {
+        "category_ids": np.arange(11, dtype=np.int32) % 3,
+        "brand_ids": np.arange(11, dtype=np.int32) % 4,
+        "price_buckets": np.arange(11, dtype=np.int32) % 5,
+        "num_categories": 3,
+        "num_brands": 4,
+        "num_price_buckets": 5,
+    }
+    model = build_model(
+        vocab_size=10,
+        max_sequence_length=5,
+        model_dim=16,
+        num_heads=2,
+        num_layers=1,
+        dropout=0.0,
+        learning_rate=1e-3,
+        num_sampled=8,
+        use_in_batch_negatives=True,
+        item_metadata=meta,
+    )
+    input_ids = tf.constant([[0, 0, 1, 2, 3], [0, 4, 5, 6, 7]], dtype=tf.int32)
+    seq_emb = model({"input_ids": input_ids}, training=True)
+    assert seq_emb.shape == (2, 5, 16)
+    logits = model({"input_ids": input_ids}, training=False)
+    assert logits.shape == (2, 11)
+    # Padding column 0 must be masked to -1e9
+    assert float(np.asarray(logits)[0, 0]) < -1e8

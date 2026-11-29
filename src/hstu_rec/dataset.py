@@ -12,6 +12,7 @@ class DatasetConfig:
     name: str
     review_url: str
     min_interactions: int
+    meta_url: str | None = None
 
 
 @dataclasses.dataclass
@@ -24,6 +25,7 @@ class ModelConfig:
     dropout: float
     learning_rate: float
     use_timestamps: bool = False
+    use_item_metadata: bool = False
 
 
 @dataclasses.dataclass
@@ -34,6 +36,7 @@ class TrainingConfig:
     steps_per_loop: int
     model_dir: str
     num_sampled: int = 10000
+    use_in_batch_negatives: bool = False
 
 
 @dataclasses.dataclass

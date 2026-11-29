@@ -5,13 +5,14 @@ import argparse
 from hstu_rec.dataset import load_config
 from hstu_rec.preprocess import download as _download
 from hstu_rec.preprocess import filter as _filter
+from hstu_rec.preprocess import metadata as _metadata
 from hstu_rec.preprocess import tfrecords as _tfrecords
 
 
 def main(config_path: str | None = None, output_dir: str | None = None) -> None:
     """CLI entry point for the preprocessing stage.
 
-    Downloads, filters, and writes TFRecords for the configured dataset.
+    Downloads, filters, writes TFRecords, and optionally processes item metadata.
     """
     if config_path is None or output_dir is None:
         parser = argparse.ArgumentParser(description="Preprocess Amazon Reviews data")
@@ -26,5 +27,13 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
     jsonl_path = _download.download(config.dataset.review_url, output_dir)
     df = _filter.filter_reviews(str(jsonl_path), config.dataset.min_interactions)
     _tfrecords.write_tfrecords(df, config.model.max_sequence_length, output_dir)
+
+    if config.dataset.meta_url:
+        meta_path = _download.download(config.dataset.meta_url, output_dir)
+        stats = _metadata.write_item_metadata(meta_path, output_dir)
+        print(
+            f"Metadata matched {stats['matched']}/{stats['vocab_size']} items "
+            f"({stats['num_categories']} categories, {stats['num_brands']} brands)"
+        )
 
     print(f"Preprocessing complete. Output written to {output_dir}")

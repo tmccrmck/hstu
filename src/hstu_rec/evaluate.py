@@ -70,6 +70,11 @@ def main(
         )
     vocab_size = int(vocab_size_path.read_text().strip())
 
+    item_metadata = None
+    if config.model.use_item_metadata:
+        from hstu_rec.preprocess.metadata import load_item_metadata
+        item_metadata = load_item_metadata(data_dir)
+
     model = build_model(
         vocab_size=vocab_size,
         max_sequence_length=config.model.max_sequence_length,
@@ -80,6 +85,7 @@ def main(
         learning_rate=config.model.learning_rate,
         num_sampled=config.training.num_sampled,
         use_timestamps=config.model.use_timestamps,
+        item_metadata=item_metadata,
     )
 
     # Build weights by running a single dummy forward pass, then load checkpoint.

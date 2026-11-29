@@ -20,6 +20,9 @@ uv run train --config configs/video_games.yaml --data data/video_games
 # 3. Evaluate on full test split (HR@10 and NDCG@10)
 uv run evaluate --config configs/video_games.yaml --data data/video_games --model runs/video_games/model.weights.h5
 
+# 4. Recommend next items for a history of ASINs
+uv run recommend --config configs/video_games.yaml --data data/video_games --model runs/video_games/model.weights.h5 --items B001234567,B007654321 --top-k 10
+
 # Benchmark throughput (synthetic data, no download required)
 uv run benchmark --config configs/video_games.yaml
 ```

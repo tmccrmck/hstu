@@ -14,7 +14,16 @@ def _l2_normalize(x, eps: float = 1e-6):
 
 
 def _sampled_softmax_loss(
-    emb_table, user_emb, targets, num_sampled, seed=None, temperature: float = 0.05
+    emb_table,
+    user_emb,
+    targets,
+    num_sampled,
+    seed=None,
+    temperature: float = 0.05,
+    embed_fn=None,
+    vocab_size: int | None = None,
+    use_in_batch_negatives: bool = False,
+    item_probs=None,
 ):
     """Sampled softmax loss with L2-normalised cosine similarity (backend-agnostic).
 
@@ -22,21 +31,36 @@ def _sampled_softmax_loss(
     all-position causal ``(batch, seq_len, model_dim)`` / ``(batch, seq_len)``.
     Positions where ``targets == 0`` (padding) are masked out of the loss.
 
+    Optionally augments uniform negatives with in-batch negatives (the last
+    target per sequence) and applies log-Q popularity bias correction when
+    ``item_probs`` is provided.
+
     Args:
-        emb_table:   float tensor ``(vocab_size+1, model_dim)``
+        emb_table:   float tensor ``(vocab_size+1, model_dim)`` (used if ``embed_fn`` is None)
         user_emb:    float tensor ``(..., model_dim)`` (already L2-normalised)
         targets:     int tensor   ``(...)`` — 1-indexed true item IDs (0 = padding)
-        num_sampled: number of randomly-sampled negatives per step
+        num_sampled: number of uniformly-sampled negatives per step
         seed:        ``keras.random.SeedGenerator`` (required for JAX tracing)
         temperature: softmax temperature scaling cosine similarities
+        embed_fn:    optional callable ``ids -> (..., model_dim)`` for metadata-fused embeddings
+        vocab_size:  total embedding table rows (``vocab_size + 1``); inferred from ``emb_table`` if None
+        use_in_batch_negatives: if True, append in-batch target items as extra negatives
+        item_probs:  optional float32 tensor ``(vocab_size+1,)`` of unigram training probabilities
+                     for log-Q popularity correction of in-batch negatives
 
     Returns:
         Scalar mean loss over non-padding positions.
     """
     import keras
 
-    vocab_size = keras.ops.shape(emb_table)[0]
+    if vocab_size is None:
+        vocab_size = keras.ops.shape(emb_table)[0]
     model_dim = keras.ops.shape(user_emb)[-1]
+
+    def _lookup(ids):
+        if embed_fn is not None:
+            return embed_fn(ids)
+        return keras.ops.take(emb_table, ids, axis=0)
 
     # Flatten leading dims (batch,) or (batch, seq_len) → (N,)
     flat_user = keras.ops.reshape(user_emb, (-1, model_dim))
@@ -48,25 +72,48 @@ def _sampled_softmax_loss(
         shape=(num_sampled,), minval=1, maxval=vocab_size, dtype="int32", seed=seed
     )
 
-    # True item logits: cosine(user_emb[i], emb_table[targets[i]]) / tau  → (N, 1)
-    true_emb = _l2_normalize(keras.ops.take(emb_table, flat_targets, axis=0))
+    # True item logits: cosine(user_emb[i], item_emb[targets[i]]) / tau  → (N, 1)
+    true_emb = _l2_normalize(_lookup(flat_targets))
     true_logits = keras.ops.sum(flat_user * true_emb, axis=-1, keepdims=True) / temperature
 
-    # Sampled logits: (flat_user @ sampled_emb.T) / tau  → (N, num_sampled)
-    sampled_emb = _l2_normalize(keras.ops.take(emb_table, sampled_ids, axis=0))
-    sampled_logits = (
-        keras.ops.matmul(flat_user, keras.ops.transpose(sampled_emb)) / temperature
-    )
+    # Uniformly-sampled negative logits: (N, num_sampled)
+    sampled_emb = _l2_normalize(_lookup(sampled_ids))
+    neg_ids = sampled_ids
+    neg_logits = keras.ops.matmul(flat_user, keras.ops.transpose(sampled_emb)) / temperature
 
-    # Mask accidental hits where a sampled negative equals the position's true target
+    if use_in_batch_negatives:
+        # Take the rightmost target per sequence (static shape (B,), always real under 5-core)
+        if len(targets.shape) == 2:
+            in_batch_ids = targets[:, -1]
+        else:
+            in_batch_ids = flat_targets
+        in_batch_emb = _l2_normalize(_lookup(in_batch_ids))
+        in_batch_logits = (
+            keras.ops.matmul(flat_user, keras.ops.transpose(in_batch_emb)) / temperature
+        )
+        # Mask any padding IDs in the in-batch pool
+        in_batch_pad = keras.ops.expand_dims(keras.ops.equal(in_batch_ids, 0), axis=0)
+        in_batch_logits = keras.ops.where(in_batch_pad, -1e9, in_batch_logits)
+
+        # Log-Q popularity correction relative to uniform prior 1/(V-1)
+        if item_probs is not None:
+            probs = keras.ops.take(item_probs, in_batch_ids, axis=0)
+            num_real = keras.ops.cast(vocab_size - 1, "float32")
+            log_q_correction = keras.ops.log(keras.ops.maximum(probs * num_real, 1e-6))
+            in_batch_logits = in_batch_logits - keras.ops.expand_dims(log_q_correction, axis=0)
+
+        neg_ids = keras.ops.concatenate([sampled_ids, in_batch_ids], axis=0)
+        neg_logits = keras.ops.concatenate([neg_logits, in_batch_logits], axis=1)
+
+    # Mask accidental hits where a negative equals the position's true target
     accidental_hits = keras.ops.equal(
-        keras.ops.expand_dims(sampled_ids, axis=0),
+        keras.ops.expand_dims(neg_ids, axis=0),
         keras.ops.expand_dims(flat_targets, axis=1),
     )
-    sampled_logits = keras.ops.where(accidental_hits, -1e9, sampled_logits)
+    neg_logits = keras.ops.where(accidental_hits, -1e9, neg_logits)
 
     # True item is always at position 0  → label is always 0
-    all_logits = keras.ops.concatenate([true_logits, sampled_logits], axis=1)
+    all_logits = keras.ops.concatenate([true_logits, neg_logits], axis=1)
     labels = keras.ops.zeros((n_pos,), dtype="int32")
 
     per_pos_loss = keras.losses.sparse_categorical_crossentropy(
@@ -128,11 +175,15 @@ def build_model(
     num_sampled: int = 10000,
     use_timestamps: bool = False,
     train_steps: int | None = None,
+    use_in_batch_negatives: bool = False,
+    item_probs=None,
+    item_metadata: dict | None = None,
 ) -> "keras.Model":
     """Build and compile the HSTU next-item prediction model.
 
-    Training uses sampled softmax (``num_sampled`` negatives per step).
-    Evaluation uses full-vocabulary logits and tracks NDCG@10.
+    Training uses all-position causal sampled softmax (``num_sampled`` negatives
+    per step, optionally augmented with log-Q-corrected in-batch negatives).
+    Evaluation uses full-vocabulary cosine logits and tracks NDCG@10 + HR@10.
 
     Args:
         vocab_size: Number of real items (padding token 0 is excluded).
@@ -141,12 +192,16 @@ def build_model(
         num_heads: HSTU attention heads.
         num_layers: HSTU blocks.
         dropout: Dropout rate.
-        learning_rate: Adam learning rate.
-        num_sampled: Negative samples per training step.
+        learning_rate: Peak AdamW learning rate.
+        num_sampled: Uniform negative samples per training step.
+        use_timestamps: Whether to add relative bucketed time attention bias.
+        train_steps: Total training steps for CosineDecay with 5% warmup (None = constant LR).
+        use_in_batch_negatives: Whether to include in-batch target items as negatives.
+        item_probs: Optional ``(vocab_size+1,)`` float32 array of training item probabilities.
+        item_metadata: Optional dict from ``load_item_metadata()`` to fuse category/brand/price.
 
     Returns:
-        Compiled Keras model.  Input: ``{"input_ids": int32[batch, max_seq_len]}``.
-        Eval output: logits ``float32[batch, vocab_size+1]``.
+        Compiled Keras model.
     """
     import keras
     import keras_hub
@@ -155,6 +210,42 @@ def build_model(
     from hstu_rec.metrics import HRAtK, NDCGAtK
 
     vocab_size_with_pad = vocab_size + 1  # index 0 = padding
+    probs_tensor = (
+        keras.ops.convert_to_tensor(item_probs, dtype="float32")
+        if item_probs is not None
+        else None
+    )
+
+    class _ItemMetadataEncoder(keras.layers.Layer):
+        """Maps item IDs to projected metadata embeddings (category + brand + price)."""
+
+        def __init__(self, meta: dict, out_dim: int, **kwargs):
+            super().__init__(**kwargs)
+            self._cat_ids = keras.ops.convert_to_tensor(meta["category_ids"], dtype="int32")
+            self._brand_ids = keras.ops.convert_to_tensor(meta["brand_ids"], dtype="int32")
+            self._price_buckets = keras.ops.convert_to_tensor(meta["price_buckets"], dtype="int32")
+            self.cat_emb = keras.layers.Embedding(
+                int(meta["num_categories"]), 16, name="cat_emb"
+            )
+            self.brand_emb = keras.layers.Embedding(
+                int(meta["num_brands"]), 16, name="brand_emb"
+            )
+            self.price_emb = keras.layers.Embedding(
+                int(meta["num_price_buckets"]), 8, name="price_emb"
+            )
+            self.proj = keras.layers.Dense(out_dim, use_bias=False, name="meta_proj")
+
+        def call(self, item_ids):
+            c = self.cat_emb(keras.ops.take(self._cat_ids, item_ids, axis=0))
+            b = self.brand_emb(keras.ops.take(self._brand_ids, item_ids, axis=0))
+            p = self.price_emb(keras.ops.take(self._price_buckets, item_ids, axis=0))
+            return self.proj(keras.ops.concatenate([c, b, p], axis=-1))
+
+        def full_table(self):
+            c = self.cat_emb(self._cat_ids)
+            b = self.brand_emb(self._brand_ids)
+            p = self.price_emb(self._price_buckets)
+            return self.proj(keras.ops.concatenate([c, b, p], axis=-1))
 
     # Thin HSTU subclass fixing three upstream RecML issues:
     # 1. Forwards attention_bias to each HSTUBlock (upstream HSTU.call omits it).
@@ -162,8 +253,9 @@ def build_model(
     # 3. Uses tie_weights=True on item_embedding to avoid allocating a dead 2x
     #    reverse_embeddings table when add_head=False.
     class _TimestampHSTU(HSTU):
-        def __init__(self, **kwargs):
+        def __init__(self, meta_encoder=None, **kwargs):
             super().__init__(**kwargs)
+            self._meta_encoder = meta_encoder
             self.item_embedding = keras_hub.layers.ReversibleEmbedding(
                 input_dim=self._vocab_size,
                 output_dim=self._model_dim,
@@ -173,6 +265,7 @@ def build_model(
                 tie_weights=True,
                 name="item_embedding",
             )
+
         def call(
             self,
             inputs,
@@ -183,6 +276,8 @@ def build_model(
             training=False,
         ):
             embeddings = self.item_embedding(inputs)
+            if self._meta_encoder is not None:
+                embeddings = embeddings + self._meta_encoder(inputs)
             if self._scale_by_sqrt_dim:
                 embeddings *= keras.ops.cast(
                     self._model_dim ** 0.5, keras.ops.dtype(embeddings)
@@ -214,15 +309,19 @@ def build_model(
             return self.item_embedding(embeddings, reverse=True)
 
     class HSTURecommender(keras.Model):
-        """HSTU recommender with sampled softmax training and NDCG@10 eval."""
+        """HSTU recommender with all-position sampled softmax training and NDCG@10/HR@10 eval."""
 
         def __init__(self):
             super().__init__(name="hstu_rec")
             self._vocab_size = vocab_size
             self._model_dim = model_dim
-            # Always use _TimestampHSTU — it accepts attention_bias=None and
-            # behaves identically to HSTU when no bias is supplied.
+            self.meta_encoder = (
+                _ItemMetadataEncoder(item_metadata, model_dim, name="item_metadata")
+                if item_metadata is not None
+                else None
+            )
             self.hstu = _TimestampHSTU(
+                meta_encoder=self.meta_encoder,
                 vocab_size=vocab_size_with_pad,
                 max_positions=max_sequence_length,
                 model_dim=model_dim,
@@ -247,27 +346,35 @@ def build_model(
 
         @property
         def embedding_table(self):
-            """Item embedding matrix ``(vocab_size+1, model_dim)``."""
+            """Base item embedding matrix ``(vocab_size+1, model_dim)``."""
             return self.hstu.item_embedding.embeddings
+
+        def embed_items(self, item_ids):
+            """Fused item embeddings (ID + optional metadata) for arbitrary item IDs."""
+            emb = keras.ops.take(self.embedding_table, item_ids, axis=0)
+            if self.meta_encoder is not None:
+                emb = emb + self.meta_encoder(item_ids)
+            return emb
+
+        def full_embedding_table(self):
+            """Full ``(vocab_size+1, model_dim)`` item table for eval/inference."""
+            table = self.embedding_table
+            if self.meta_encoder is not None:
+                table = table + self.meta_encoder.full_table()
+            return table
 
         def call(self, inputs, training=False):
             """Forward pass.
 
             Returns:
-                training=True:  user embedding ``(batch, model_dim)`` —
-                    cheaper than a full vocab projection; used by
-                    ``compute_loss`` for sampled softmax.
-                training=False: full logits ``(batch, vocab_size+1)`` —
-                    used for NDCG@10 and inference.
+                training=True:  all-position user embeddings ``(batch, seq_len, model_dim)``
+                training=False: full logits ``(batch, vocab_size+1)`` with padding col 0 masked
             """
             input_ids = inputs["input_ids"]
             padding_mask = keras.ops.cast(input_ids, "bool")
 
             attention_bias = None
             if self.time_bias is not None:
-                # timestamps: (batch, seq_len) int32 Unix seconds
-                # RelativeBucketedTimeAndPositionBasedBias computes pairwise
-                # log-bucketed time differences → (batch, seq_len, seq_len)
                 timestamps = keras.ops.cast(inputs["timestamps"], "int32")
                 attention_bias = self.time_bias(timestamps)
 
@@ -278,11 +385,9 @@ def build_model(
                 training=training,
             )
             if training:
-                # All-position causal representations: (batch, seq_len, model_dim)
                 return _l2_normalize(seq_out)
             user_emb = _l2_normalize(self.last_token(seq_out, input_ids))
-            # Tied L2-normalised cosine projection scaled by temperature (0.05)
-            norm_table = _l2_normalize(self.embedding_table)
+            norm_table = _l2_normalize(self.full_embedding_table())
             logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
             # Mask padding token ID 0 so it can never appear in top-K recommendations
             batch_size = keras.ops.shape(logits)[0]
@@ -290,17 +395,17 @@ def build_model(
             return keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
 
         def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
-            """Loss computation — the primary gradient customisation point.
-
-            During training ``y_pred`` is user embedding (batch, model_dim);
-            sampled softmax avoids the full vocab projection.
-            During eval ``y_pred`` is full logits (batch, vocab_size+1);
-            standard sparse CE is used to track val_loss.
-            """
             if training:
                 loss = _sampled_softmax_loss(
-                    self.embedding_table, y_pred, y, num_sampled,
+                    self.embedding_table,
+                    y_pred,
+                    y,
+                    num_sampled,
                     seed=self._seed_generator,
+                    embed_fn=self.embed_items if self.meta_encoder is not None else None,
+                    vocab_size=vocab_size_with_pad,
+                    use_in_batch_negatives=use_in_batch_negatives,
+                    item_probs=probs_tensor,
                 )
             else:
                 loss = keras.ops.mean(
@@ -356,6 +461,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         data_dir = args.data
 
     import keras
+    import numpy as np
     from hstu_rec.dataset import load_config, make_data_factory
 
     config = load_config(config_path)
@@ -366,6 +472,16 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
             f"vocab_size.txt not found in {data_dir}. Run preprocess first."
         )
     vocab_size = int(vocab_size_path.read_text().strip())
+
+    item_probs = None
+    probs_path = Path(data_dir) / "item_probs.npy"
+    if config.training.use_in_batch_negatives and probs_path.exists():
+        item_probs = np.load(probs_path)
+
+    item_metadata = None
+    if config.model.use_item_metadata:
+        from hstu_rec.preprocess.metadata import load_item_metadata
+        item_metadata = load_item_metadata(data_dir)
 
     model = build_model(
         vocab_size=vocab_size,
@@ -378,13 +494,15 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         num_sampled=config.training.num_sampled,
         use_timestamps=config.model.use_timestamps,
         train_steps=config.training.train_steps,
+        use_in_batch_negatives=config.training.use_in_batch_negatives,
+        item_probs=item_probs,
+        item_metadata=item_metadata,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()
     val_ds = make_data_factory(config, data_dir, "val").make()
 
     os.makedirs(config.training.model_dir, exist_ok=True)
-
     weights_path = os.path.join(config.training.model_dir, "model.weights.h5")
 
     model.fit(

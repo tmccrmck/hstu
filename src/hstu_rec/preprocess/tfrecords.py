@@ -29,6 +29,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
         max_seq_len: Length of input_ids in each TFRecord example.
         output_dir: Directory to write all output files.
     """
+    import numpy as np
     import tensorflow as tf  # lazy import — keeps module importable without TF on PATH
 
     def _make_eval_example(
@@ -62,6 +63,8 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     ).to_parquet(out / "item_map.parquet", index=False)
     (out / "vocab_size.txt").write_text(str(vocab_size))
 
+    train_counts = np.zeros(vocab_size + 1, dtype=np.float64)
+
     train_writer = tf.io.TFRecordWriter(str(out / "train.tfrecord"))
     val_writer = tf.io.TFRecordWriter(str(out / "val.tfrecord"))
     test_writer = tf.io.TFRecordWriter(str(out / "test.tfrecord"))
@@ -90,6 +93,8 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
             train_seq = seq[:-2]
             train_ts  = ts[:-2]
             if len(train_seq) >= 2:
+                for item_id in train_seq[1:]:
+                    train_counts[item_id] += 1.0
                 train_writer.write(
                     _make_train_example(
                         _pad_left(train_seq[:-1], max_seq_len),
@@ -101,3 +106,10 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
         train_writer.close()
         val_writer.close()
         test_writer.close()
+
+    # Smoothed unigram item probabilities from training targets only (for log-Q correction).
+    # Index 0 (padding) stays 0.0; real items 1..vocab_size sum to 1.0.
+    smoothed = train_counts[1:] + 1.0
+    item_probs = np.zeros(vocab_size + 1, dtype=np.float32)
+    item_probs[1:] = (smoothed / smoothed.sum()).astype(np.float32)
+    np.save(out / "item_probs.npy", item_probs)

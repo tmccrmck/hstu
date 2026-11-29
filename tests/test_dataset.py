@@ -23,6 +23,7 @@ def test_load_config_dataset_fields(video_games_config_path):
     config = load_config(video_games_config_path)
     assert config.dataset.name == "video_games"
     assert "Video_Games.jsonl.gz" in config.dataset.review_url
+    assert "meta_Video_Games.jsonl.gz" in config.dataset.meta_url
     assert config.dataset.min_interactions == 5
 
 
@@ -30,12 +31,13 @@ def test_load_config_model_fields(video_games_config_path):
     config = load_config(video_games_config_path)
     assert config.model.vocab_size is None
     assert config.model.max_sequence_length == 50
-    assert config.model.model_dim == 64
+    assert config.model.model_dim == 128
     assert config.model.num_heads == 4
     assert config.model.num_layers == 4
     assert config.model.dropout == 0.2
     assert config.model.learning_rate == pytest.approx(1e-3)
     assert config.model.use_timestamps is True
+    assert config.model.use_item_metadata is True
 
 
 def test_load_config_training_fields(video_games_config_path):
@@ -46,6 +48,7 @@ def test_load_config_training_fields(video_games_config_path):
     assert config.training.steps_per_loop == 150
     assert config.training.model_dir == "runs/video_games"
     assert config.training.num_sampled == 1000
+    assert config.training.use_in_batch_negatives is True
 
 
 def test_load_config_missing_file():
