@@ -7,6 +7,9 @@ from pathlib import Path
 def evaluate(model, test_ds) -> dict[str, float]:
     """Compute HR@10 and NDCG@10 over an entire test dataset.
 
+    Uses ``model.evaluate()`` so the forward pass and metric updates are
+    JIT-compiled on the JAX backend instead of running eager per-batch.
+
     Args:
         model: Compiled ``HSTURecommender``.  Called with ``training=False``
                so it returns full ``(batch, vocab_size+1)`` logits.
@@ -17,22 +20,13 @@ def evaluate(model, test_ds) -> dict[str, float]:
     Returns:
         Dict with keys ``"hr@10"``, ``"ndcg@10"``, ``"n_users"``.
     """
-    from hstu_rec.metrics import HRAtK, NDCGAtK
-
-    hr = HRAtK(k=10)
-    ndcg = NDCGAtK(k=10)
-    n = 0
-
-    for x, y in test_ds:
-        logits = model(x, training=False)
-        hr.update_state(y, logits)
-        ndcg.update_state(y, logits)
-        n += int(logits.shape[0])
+    metrics = model.evaluate(test_ds, return_dict=True, verbose=0)
+    n_users = int(round(float(model._hr_metric._count)))
 
     return {
-        "hr@10": float(hr.result()),
-        "ndcg@10": float(ndcg.result()),
-        "n_users": n,
+        "hr@10": float(metrics["hr_at_10"]),
+        "ndcg@10": float(metrics["ndcg_at_10"]),
+        "n_users": n_users,
     }
 
 

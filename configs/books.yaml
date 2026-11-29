@@ -9,9 +9,9 @@ model:
   model_dim: 128
   num_heads: 4
   num_layers: 4
-  dropout: 0.5
+  dropout: 0.2
   learning_rate: 0.001
-  use_timestamps: false
+  use_timestamps: true
 
 training:
   batch_size: 256

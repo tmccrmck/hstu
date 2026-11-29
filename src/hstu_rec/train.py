@@ -117,6 +117,7 @@ def build_model(
     learning_rate: float,
     num_sampled: int = 10000,
     use_timestamps: bool = False,
+    train_steps: int | None = None,
 ) -> "keras.Model":
     """Build and compile the HSTU next-item prediction model.
 
@@ -141,7 +142,7 @@ def build_model(
     import keras_hub
     from recml.layers.keras.hstu import HSTU
     from recml.layers.keras import utils as hstu_utils
-    from hstu_rec.metrics import NDCGAtK
+    from hstu_rec.metrics import HRAtK, NDCGAtK
 
     vocab_size_with_pad = vocab_size + 1  # index 0 = padding
 
@@ -232,6 +233,7 @@ def build_model(
             self._seed_generator = keras.random.SeedGenerator()
             self._loss_tracker = keras.metrics.Mean(name="loss")
             self._ndcg_metric = NDCGAtK(k=10)
+            self._hr_metric = HRAtK(k=10)
 
         @property
         def embedding_table(self):
@@ -299,19 +301,34 @@ def build_model(
             return loss
 
         def compute_metrics(self, x, y, y_pred, sample_weight=None):
-            """Update NDCG@10 only when ``y_pred`` is full logits (eval mode)."""
+            """Update NDCG@10 and HR@10 only when ``y_pred`` is full logits (eval mode)."""
             if y_pred.shape[-1] == self._vocab_size + 1:
                 self._ndcg_metric.update_state(y, y_pred, sample_weight)
+                self._hr_metric.update_state(y, y_pred, sample_weight)
             return {m.name: m.result() for m in self.metrics}
 
         @property
         def metrics(self):
-            return [self._loss_tracker, self._ndcg_metric]
+            return [self._loss_tracker, self._ndcg_metric, self._hr_metric]
+
+    if train_steps is not None and train_steps > 0:
+        warmup_steps = max(1, int(0.05 * train_steps))
+        lr_schedule: float | keras.optimizers.schedules.LearningRateSchedule = (
+            keras.optimizers.schedules.CosineDecay(
+                initial_learning_rate=0.0,
+                decay_steps=train_steps,
+                alpha=0.1,
+                warmup_target=learning_rate,
+                warmup_steps=warmup_steps,
+            )
+        )
+    else:
+        lr_schedule = learning_rate
 
     model = HSTURecommender()
     model.compile(
         optimizer=keras.optimizers.AdamW(
-            learning_rate=learning_rate, weight_decay=1e-4
+            learning_rate=lr_schedule, weight_decay=1e-4
         )
     )
     return model
@@ -349,6 +366,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         learning_rate=config.model.learning_rate,
         num_sampled=config.training.num_sampled,
         use_timestamps=config.model.use_timestamps,
+        train_steps=config.training.train_steps,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()
