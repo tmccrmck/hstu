@@ -199,6 +199,50 @@ def _format_misc_tags(misc, max_tags: int = 8) -> str:
     return ", ".join(tags)
 
 
+def _build_geo_neighbors(
+    latitudes: np.ndarray,
+    longitudes: np.ndarray,
+    k: int = 64,
+) -> np.ndarray:
+    """For each POI with valid coordinates, find its ``k`` geographically nearest POIs.
+
+    Uses ``scipy.spatial.cKDTree`` on 3D unit-sphere coordinates (exact chord
+    distance == monotonic with Haversine distance) with a pure-NumPy fallback
+    for tiny test datasets. Returns ``(vocab_size + 1, k)`` int32 array (0 = missing).
+    """
+    n = len(latitudes)
+    neighbors = np.zeros((n, k), dtype=np.int32)
+    valid_idx = np.flatnonzero((latitudes != 0.0) | (longitudes != 0.0))
+    if len(valid_idx) <= 1:
+        return neighbors
+
+    lat_r = np.deg2rad(latitudes[valid_idx].astype(np.float64))
+    lon_r = np.deg2rad(longitudes[valid_idx].astype(np.float64))
+    pts = np.stack(
+        [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)],
+        axis=1,
+    )
+    k_query = min(k + 1, len(valid_idx))
+
+    try:
+        from scipy.spatial import cKDTree
+
+        tree = cKDTree(pts)
+        _, idx = tree.query(pts, k=k_query, workers=-1)
+    except ImportError:
+        # Fallback for environments without scipy (e.g. small unit tests)
+        dists = np.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1)
+        idx = np.argsort(dists, axis=1)[:, :k_query]
+
+    if idx.ndim == 1:
+        idx = idx[:, None]
+    # Drop self (column 0) and map back to item IDs
+    nbr_local = idx[:, 1:]
+    nbr_ids = valid_idx[nbr_local].astype(np.int32)
+    neighbors[valid_idx, : nbr_ids.shape[1]] = nbr_ids
+    return neighbors
+
+
 def write_google_maps_metadata(
     meta_json_path: str | Path,
     output_dir: str | Path,
@@ -295,6 +339,7 @@ def write_google_maps_metadata(
 
     num_categories = len(cat_to_id) + 1
     num_brands = len(cell_to_id) + 1
+    geo_neighbors = _build_geo_neighbors(latitudes, longitudes, k=64)
 
     np.savez(
         out / "item_metadata.npz",
@@ -303,6 +348,7 @@ def write_google_maps_metadata(
         price_buckets=price_buckets,
         latitudes=latitudes,
         longitudes=longitudes,
+        geo_neighbors=geo_neighbors,
         num_categories=np.int32(num_categories),
         num_brands=np.int32(num_brands),
         num_price_buckets=np.int32(8),

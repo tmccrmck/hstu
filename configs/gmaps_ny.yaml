@@ -8,8 +8,8 @@ dataset:
 model:
   vocab_size: null
   max_sequence_length: 50
-  model_dim: 128
-  num_heads: 4
+  model_dim: 256
+  num_heads: 8
   num_layers: 4
   dropout: 0.2
   learning_rate: 0.001
@@ -23,9 +23,10 @@ model:
 
 training:
   batch_size: 128
-  train_steps: 20000
+  train_steps: 25000
   steps_per_eval: 250
-  steps_per_loop: 400
+  steps_per_loop: 500
   model_dir: runs/gmaps_ny
   num_sampled: 1000
   use_in_batch_negatives: true
+  num_geo_negatives: 16

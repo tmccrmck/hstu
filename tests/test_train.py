@@ -300,7 +300,11 @@ def test_build_model_with_ratings_and_title_embeddings():
         "input_ids": tf.constant([[0, 0, 1, 2, 3], [0, 4, 5, 6, 7]], dtype=tf.int32),
         "ratings": tf.constant([[0, 0, 5, 4, 1], [0, 5, 5, 3, 2]], dtype=tf.int32),
     }
-    assert model(inputs, training=True).shape == (2, 5, 16)
+    seq_emb = model(inputs, training=True)
+    assert seq_emb.shape == (2, 5, 16)
+    targets = tf.constant([[0, 0, 2, 3, 4], [0, 5, 6, 7, 8]], dtype=tf.int32)
+    loss = model.compute_loss(x=inputs, y=targets, y_pred=seq_emb, training=True)
+    assert np.isfinite(float(np.asarray(loss)))
     logits = model(inputs, training=False)
     assert logits.shape == (2, 11)
     assert float(np.asarray(logits)[0, 0]) < -1e8
@@ -319,6 +323,7 @@ def test_build_model_with_spatial_bias_and_periodic_time():
         "price_buckets": np.arange(11, dtype=np.int32) % 5,
         "latitudes": np.array([0.0] + [40.70 + 0.01 * i for i in range(10)], dtype=np.float32),
         "longitudes": np.array([0.0] + [-74.00 + 0.01 * i for i in range(10)], dtype=np.float32),
+        "geo_neighbors": np.tile(np.arange(1, 5, dtype=np.int32), (11, 1)),
         "num_categories": 3,
         "num_brands": 4,
         "num_price_buckets": 5,
@@ -336,6 +341,7 @@ def test_build_model_with_spatial_bias_and_periodic_time():
         use_periodic_time=True,
         use_spatial_bias=True,
         use_candidate_distance_bias=True,
+        num_geo_negatives=3,
         item_metadata=meta,
     )
     inputs = {
@@ -346,7 +352,11 @@ def test_build_model_with_spatial_bias_and_periodic_time():
             dtype=tf.int32,
         ),
     }
-    assert model(inputs, training=True).shape == (2, 5, 16)
+    seq_emb = model(inputs, training=True)
+    assert seq_emb.shape == (2, 5, 16)
+    targets = tf.constant([[0, 0, 2, 3, 4], [0, 5, 6, 7, 8]], dtype=tf.int32)
+    loss = model.compute_loss(x=inputs, y=targets, y_pred=seq_emb, training=True)
+    assert np.isfinite(float(np.asarray(loss)))
     logits = model(inputs, training=False)
     assert logits.shape == (2, 11)
     assert float(np.asarray(logits)[0, 0]) < -1e8

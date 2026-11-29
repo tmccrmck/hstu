@@ -26,6 +26,8 @@ def _sampled_softmax_loss(
     item_probs=None,
     anchor_ids=None,
     cand_dist_bias=None,
+    geo_neighbors=None,
+    num_geo_negatives: int = 0,
 ):
     """Sampled softmax loss with L2-normalised cosine similarity (backend-agnostic).
 
@@ -112,15 +114,52 @@ def _sampled_softmax_loss(
         keras.ops.expand_dims(neg_ids, axis=0),
         keras.ops.expand_dims(flat_targets, axis=1),
     )
+
+    flat_anchors = keras.ops.reshape(anchor_ids, (-1,)) if anchor_ids is not None else None
+    clat = clon = cv = None
     if cand_dist_bias is not None and anchor_ids is not None:
-        flat_anchors = keras.ops.reshape(anchor_ids, (-1,))
-        true_logits = true_logits + cand_dist_bias.score_pairs(flat_anchors, flat_targets)
-        neg_logits = neg_logits + cand_dist_bias.score_matrix(flat_anchors, neg_ids)
+        if len(anchor_ids.shape) == 2:
+            clat_2d, clon_2d, cv_2d = cand_dist_bias.prefix_centroids(anchor_ids)
+            clat = keras.ops.reshape(clat_2d, (-1,))
+            clon = keras.ops.reshape(clon_2d, (-1,))
+            cv = keras.ops.reshape(cv_2d, (-1,))
+        true_logits = true_logits + cand_dist_bias.score_pairs(
+            flat_anchors, flat_targets, clat=clat, clon=clon, cv=cv
+        )
+        neg_logits = neg_logits + cand_dist_bias.score_matrix(
+            flat_anchors, neg_ids, clat=clat, clon=clon, cv=cv
+        )
 
     neg_logits = keras.ops.where(accidental_hits, -1e9, neg_logits)
 
+    logit_parts = [true_logits, neg_logits]
+
+    # Hard geo-local negatives: sample G nearby POIs per position from precomputed KD-tree
+    if geo_neighbors is not None and num_geo_negatives > 0 and flat_anchors is not None:
+        k_pool = keras.ops.shape(geo_neighbors)[1]
+        col_idx = keras.random.randint(
+            shape=(n_pos, num_geo_negatives), minval=0, maxval=k_pool, dtype="int32", seed=seed
+        )
+        anchor_nbrs = keras.ops.take(geo_neighbors, flat_anchors, axis=0)  # (N, k_pool)
+        geo_neg_ids = keras.ops.take_along_axis(anchor_nbrs, col_idx, axis=1)  # (N, G)
+        geo_neg_emb = _l2_normalize(_lookup(geo_neg_ids))  # (N, G, D)
+        geo_neg_logits = (
+            keras.ops.sum(keras.ops.expand_dims(flat_user, axis=1) * geo_neg_emb, axis=-1)
+            / temperature
+        )
+        if cand_dist_bias is not None:
+            geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
+                flat_anchors, geo_neg_ids, clat=clat, clon=clon, cv=cv
+            )
+        geo_invalid = keras.ops.logical_or(
+            keras.ops.equal(geo_neg_ids, 0),
+            keras.ops.equal(geo_neg_ids, keras.ops.expand_dims(flat_targets, axis=1)),
+        )
+        geo_neg_logits = keras.ops.where(geo_invalid, -1e9, geo_neg_logits)
+        logit_parts.append(geo_neg_logits)
+
     # True item is always at position 0  → label is always 0
-    all_logits = keras.ops.concatenate([true_logits, neg_logits], axis=1)
+    all_logits = keras.ops.concatenate(logit_parts, axis=1)
     labels = keras.ops.zeros((n_pos,), dtype="int32")
 
     per_pos_loss = keras.losses.sparse_categorical_crossentropy(
@@ -190,6 +229,7 @@ def build_model(
     use_spatial_bias: bool = False,
     use_periodic_time: bool = False,
     use_candidate_distance_bias: bool = False,
+    num_geo_negatives: int = 0,
 ) -> "keras.Model":
     """Build and compile the HSTU next-item prediction model.
 
@@ -226,6 +266,11 @@ def build_model(
     probs_tensor = (
         keras.ops.convert_to_tensor(item_probs, dtype="float32")
         if item_probs is not None
+        else None
+    )
+    geo_neighbors_tensor = (
+        keras.ops.convert_to_tensor(item_metadata["geo_neighbors"], dtype="int32")
+        if (item_metadata is not None and "geo_neighbors" in item_metadata and num_geo_negatives > 0)
         else None
     )
 
@@ -302,7 +347,7 @@ def build_model(
             return out
 
     class _CandidateDistanceBias(keras.layers.Layer):
-        """Log-bucketed Haversine distance logit bias between anchor place and candidate POI."""
+        """Log-bucketed Haversine distance logit bias (last-place + causal user centroid)."""
 
         def __init__(self, latitudes, longitudes, num_buckets: int = 32, **kwargs):
             super().__init__(**kwargs)
@@ -319,7 +364,26 @@ def build_model(
                 trainable=True,
                 name="cand_dist_w",
             )
+            self._centroid_dist_w = self.add_weight(
+                shape=(self._num_buckets + 1,),
+                initializer="zeros",
+                trainable=True,
+                name="centroid_dist_w",
+            )
             self.built = True
+
+        def prefix_centroids(self, input_ids):
+            """Causal prefix centroid ``(clat, clon, cvalid)`` for ``input_ids (B, L)``."""
+            lat = keras.ops.take(self._lat_rad, input_ids, axis=0)
+            lon = keras.ops.take(self._lon_rad, input_ids, axis=0)
+            v = keras.ops.take(self._valid, input_ids, axis=0)
+            vf = keras.ops.cast(v, "float32")
+            cnt = keras.ops.cumsum(vf, axis=1)
+            denom = keras.ops.maximum(cnt, 1.0)
+            clat = keras.ops.cumsum(lat * vf, axis=1) / denom
+            clon = keras.ops.cumsum(lon * vf, axis=1) / denom
+            cv = keras.ops.greater(cnt, 0.0)
+            return clat, clon, cv
 
         def _buckets_from_coords(self, lat1, lon1, v1, lat2, lon2, v2):
             dlat = lat1 - lat2
@@ -338,7 +402,7 @@ def build_model(
             pair_valid = keras.ops.logical_and(v1, v2)
             return keras.ops.where(pair_valid, buckets, keras.ops.zeros_like(buckets))
 
-        def score_pairs(self, anchor_ids, target_ids):
+        def score_pairs(self, anchor_ids, target_ids, clat=None, clon=None, cv=None):
             """Paired bias ``(N, 1)`` for ``(anchor_ids[i], target_ids[i])``."""
             lat1 = keras.ops.take(self._lat_rad, anchor_ids, axis=0)
             lon1 = keras.ops.take(self._lon_rad, anchor_ids, axis=0)
@@ -346,10 +410,13 @@ def build_model(
             lat2 = keras.ops.take(self._lat_rad, target_ids, axis=0)
             lon2 = keras.ops.take(self._lon_rad, target_ids, axis=0)
             v2 = keras.ops.take(self._valid, target_ids, axis=0)
-            buckets = self._buckets_from_coords(lat1, lon1, v1, lat2, lon2, v2)
-            return keras.ops.expand_dims(keras.ops.take(self._dist_w, buckets, axis=0), axis=-1)
+            bias = keras.ops.take(self._dist_w, self._buckets_from_coords(lat1, lon1, v1, lat2, lon2, v2), axis=0)
+            if clat is not None:
+                cb = self._buckets_from_coords(clat, clon, cv, lat2, lon2, v2)
+                bias = bias + keras.ops.take(self._centroid_dist_w, cb, axis=0)
+            return keras.ops.expand_dims(bias, axis=-1)
 
-        def score_matrix(self, anchor_ids, cand_ids):
+        def score_matrix(self, anchor_ids, cand_ids, clat=None, clon=None, cv=None):
             """Matrix bias ``(N, M)`` for ``(anchor_ids[i], cand_ids[j])``."""
             lat1 = keras.ops.expand_dims(keras.ops.take(self._lat_rad, anchor_ids, axis=0), 1)
             lon1 = keras.ops.expand_dims(keras.ops.take(self._lon_rad, anchor_ids, axis=0), 1)
@@ -357,10 +424,37 @@ def build_model(
             lat2 = keras.ops.expand_dims(keras.ops.take(self._lat_rad, cand_ids, axis=0), 0)
             lon2 = keras.ops.expand_dims(keras.ops.take(self._lon_rad, cand_ids, axis=0), 0)
             v2 = keras.ops.expand_dims(keras.ops.take(self._valid, cand_ids, axis=0), 0)
-            buckets = self._buckets_from_coords(lat1, lon1, v1, lat2, lon2, v2)
-            return keras.ops.take(self._dist_w, buckets, axis=0)
+            bias = keras.ops.take(self._dist_w, self._buckets_from_coords(lat1, lon1, v1, lat2, lon2, v2), axis=0)
+            if clat is not None:
+                cb = self._buckets_from_coords(
+                    keras.ops.expand_dims(clat, 1),
+                    keras.ops.expand_dims(clon, 1),
+                    keras.ops.expand_dims(cv, 1),
+                    lat2, lon2, v2,
+                )
+                bias = bias + keras.ops.take(self._centroid_dist_w, cb, axis=0)
+            return bias
 
-        def score_all(self, anchor_ids):
+        def score_per_pos(self, anchor_ids, cand_ids_2d, clat=None, clon=None, cv=None):
+            """Per-position bias ``(N, G)`` for ``(anchor_ids[i], cand_ids_2d[i, g])``."""
+            lat1 = keras.ops.expand_dims(keras.ops.take(self._lat_rad, anchor_ids, axis=0), 1)
+            lon1 = keras.ops.expand_dims(keras.ops.take(self._lon_rad, anchor_ids, axis=0), 1)
+            v1 = keras.ops.expand_dims(keras.ops.take(self._valid, anchor_ids, axis=0), 1)
+            lat2 = keras.ops.take(self._lat_rad, cand_ids_2d, axis=0)
+            lon2 = keras.ops.take(self._lon_rad, cand_ids_2d, axis=0)
+            v2 = keras.ops.take(self._valid, cand_ids_2d, axis=0)
+            bias = keras.ops.take(self._dist_w, self._buckets_from_coords(lat1, lon1, v1, lat2, lon2, v2), axis=0)
+            if clat is not None:
+                cb = self._buckets_from_coords(
+                    keras.ops.expand_dims(clat, 1),
+                    keras.ops.expand_dims(clon, 1),
+                    keras.ops.expand_dims(cv, 1),
+                    lat2, lon2, v2,
+                )
+                bias = bias + keras.ops.take(self._centroid_dist_w, cb, axis=0)
+            return bias
+
+        def score_all(self, anchor_ids, clat=None, clon=None, cv=None):
             """Full-vocab bias ``(B, V)`` for eval/inference."""
             lat1 = keras.ops.expand_dims(keras.ops.take(self._lat_rad, anchor_ids, axis=0), 1)
             lon1 = keras.ops.expand_dims(keras.ops.take(self._lon_rad, anchor_ids, axis=0), 1)
@@ -368,11 +462,35 @@ def build_model(
             lat2 = keras.ops.expand_dims(self._lat_rad, 0)
             lon2 = keras.ops.expand_dims(self._lon_rad, 0)
             v2 = keras.ops.expand_dims(self._valid, 0)
-            buckets = self._buckets_from_coords(lat1, lon1, v1, lat2, lon2, v2)
-            return keras.ops.take(self._dist_w, buckets, axis=0)
+            bias = keras.ops.take(self._dist_w, self._buckets_from_coords(lat1, lon1, v1, lat2, lon2, v2), axis=0)
+            if clat is not None:
+                cb = self._buckets_from_coords(
+                    keras.ops.expand_dims(clat, 1),
+                    keras.ops.expand_dims(clon, 1),
+                    keras.ops.expand_dims(cv, 1),
+                    lat2, lon2, v2,
+                )
+                bias = bias + keras.ops.take(self._centroid_dist_w, cb, axis=0)
+            return bias
 
-        def call(self, anchor_ids):
-            return self.score_all(anchor_ids)
+        def call(self, inputs):
+            # inputs is input_ids (B, L)
+            mask = keras.ops.not_equal(inputs, 0)
+            seq_len = keras.ops.shape(inputs)[1]
+            positions = keras.ops.arange(seq_len, dtype="int32")
+            masked_pos = keras.ops.where(mask, positions, keras.ops.full_like(positions, -1))
+            last_idx = keras.ops.argmax(masked_pos, axis=1)
+            last_item_ids = keras.ops.squeeze(
+                keras.ops.take_along_axis(inputs, keras.ops.expand_dims(last_idx, -1), axis=1),
+                axis=1,
+            )
+            clat_2d, clon_2d, cv_2d = self.prefix_centroids(inputs)
+            return self.score_all(
+                last_item_ids,
+                clat=clat_2d[:, -1],
+                clon=clon_2d[:, -1],
+                cv=cv_2d[:, -1],
+            )
 
     class _RelativeSpatialDistanceBias(keras.layers.Layer):
         """Log-bucketed pairwise Haversine distance attention bias ``(B, L, L)``."""
@@ -626,19 +744,7 @@ def build_model(
             norm_table = _l2_normalize(self.full_embedding_table())
             logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / 0.05
             if self.cand_dist_bias is not None:
-                seq_len = keras.ops.shape(input_ids)[1]
-                positions = keras.ops.arange(seq_len, dtype="int32")
-                masked_pos = keras.ops.where(
-                    padding_mask, positions, keras.ops.full_like(positions, -1)
-                )
-                last_idx = keras.ops.argmax(masked_pos, axis=1)
-                last_item_ids = keras.ops.squeeze(
-                    keras.ops.take_along_axis(
-                        input_ids, keras.ops.expand_dims(last_idx, -1), axis=1
-                    ),
-                    axis=1,
-                )
-                logits = logits + self.cand_dist_bias(last_item_ids)
+                logits = logits + self.cand_dist_bias(input_ids)
             # Mask padding token ID 0 so it can never appear in top-K recommendations
             batch_size = keras.ops.shape(logits)[0]
             pad_col = keras.ops.full((batch_size, 1), -1e9, dtype=logits.dtype)
@@ -658,6 +764,8 @@ def build_model(
                     item_probs=probs_tensor,
                     anchor_ids=x["input_ids"] if (x is not None and "input_ids" in x) else None,
                     cand_dist_bias=self.cand_dist_bias,
+                    geo_neighbors=geo_neighbors_tensor,
+                    num_geo_negatives=num_geo_negatives,
                 )
             else:
                 loss = keras.ops.mean(
@@ -759,6 +867,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         use_spatial_bias=config.model.use_spatial_bias,
         use_periodic_time=config.model.use_periodic_time,
         use_candidate_distance_bias=config.model.use_candidate_distance_bias,
+        num_geo_negatives=config.training.num_geo_negatives,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()

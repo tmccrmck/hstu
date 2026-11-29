@@ -43,6 +43,7 @@ class TrainingConfig:
     model_dir: str
     num_sampled: int = 10000
     use_in_batch_negatives: bool = False
+    num_geo_negatives: int = 0
 
 
 @dataclasses.dataclass

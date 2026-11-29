@@ -88,6 +88,11 @@ def test_load_google_maps_reviews_and_metadata(tmp_path):
     assert meta["price_buckets"][1] == 2
     assert meta["price_buckets"][2] == 0
     assert meta["brand_ids"][1] != meta["brand_ids"][2]
+    assert "geo_neighbors" in meta
+    assert meta["geo_neighbors"].shape == (6, 64)
+    # Item 1's nearest valid neighbor must be item 2 (and vice versa)
+    assert meta["geo_neighbors"][1, 0] == 2
+    assert meta["geo_neighbors"][2, 0] == 1
 
     titles = pd.read_parquet(out_dir / "item_titles.parquet")
     assert any(

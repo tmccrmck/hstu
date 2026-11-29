@@ -162,6 +162,8 @@ def load_item_metadata(data_dir: str | Path) -> dict[str, np.ndarray | int]:
     if "latitudes" in data and "longitudes" in data:
         out["latitudes"] = data["latitudes"]
         out["longitudes"] = data["longitudes"]
+    if "geo_neighbors" in data:
+        out["geo_neighbors"] = data["geo_neighbors"]
     return out
 
 
