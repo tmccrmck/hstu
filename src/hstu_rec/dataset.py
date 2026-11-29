@@ -48,6 +48,7 @@ class TrainingConfig:
     use_in_batch_negatives: bool = False
     num_geo_negatives: int = 0
     mixed_precision: str | None = None
+    steps_per_execution: int = 1
 
 
 @dataclasses.dataclass

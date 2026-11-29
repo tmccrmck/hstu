@@ -257,6 +257,7 @@ def build_model(
     use_periodic_time: bool = False,
     use_candidate_distance_bias: bool = False,
     num_geo_negatives: int = 0,
+    steps_per_execution: int = 1,
 ) -> HSTURecommender:
     """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
     if train_steps is not None and train_steps > 0:
@@ -293,6 +294,7 @@ def build_model(
         num_geo_negatives=num_geo_negatives,
     )
     model.compile(
-        optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2)
+        optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2),
+        steps_per_execution=steps_per_execution,
     )
     return model

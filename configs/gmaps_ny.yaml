@@ -12,7 +12,7 @@ model:
   num_heads: 8
   num_layers: 4
   dropout: 0.2
-  learning_rate: 0.001
+  learning_rate: 0.0015
   use_timestamps: true
   use_periodic_time: true
   use_spatial_bias: true
@@ -22,12 +22,13 @@ model:
   use_title_embeddings: true
 
 training:
-  batch_size: 128
-  train_steps: 25000
-  steps_per_eval: 250
-  steps_per_loop: 500
+  batch_size: 256
+  train_steps: 12500
+  steps_per_eval: 100
+  steps_per_loop: 1250
   model_dir: runs/gmaps_ny
   num_sampled: 1000
   use_in_batch_negatives: true
-  num_geo_negatives: 16
+  num_geo_negatives: 4
   mixed_precision: mixed_float16
+  steps_per_execution: 25

@@ -98,6 +98,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         use_periodic_time=config.model.use_periodic_time,
         use_candidate_distance_bias=config.model.use_candidate_distance_bias,
         num_geo_negatives=config.training.num_geo_negatives,
+        steps_per_execution=config.training.steps_per_execution,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()
