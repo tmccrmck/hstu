@@ -79,14 +79,46 @@ class TFRecordDataFactory:
             tf.data.Dataset.list_files(self.path, shuffle=self.is_training),
             num_parallel_reads=tf.data.AUTOTUNE,
         )
-        parse_fn = parse_tfrecord_fn(self.max_sequence_length, is_training=self.is_training)
-        ds = ds.map(parse_fn, num_parallel_calls=tf.data.AUTOTUNE)
         if self.is_training:
             options = tf.data.Options()
             options.experimental_deterministic = False
             ds = ds.with_options(options).shuffle(buffer_size=10_000).repeat()
         drop_rem = self.is_training if self.drop_remainder is None else self.drop_remainder
-        return ds.batch(self.batch_size, drop_remainder=drop_rem).prefetch(tf.data.AUTOTUNE)
+        parse_batch = parse_tfrecord_batch_fn(
+            self.max_sequence_length, is_training=self.is_training
+        )
+        return (
+            ds.batch(self.batch_size, drop_remainder=drop_rem)
+            .map(parse_batch, num_parallel_calls=tf.data.AUTOTUNE)
+            .prefetch(tf.data.AUTOTUNE)
+        )
+
+
+def parse_tfrecord_batch_fn(max_sequence_length: int, is_training: bool = False) -> Callable:
+    """Return a function that vector-deserialises a batch of TFRecord examples."""
+    import tensorflow as tf  # lazy import
+
+    target_key = "target_ids" if is_training else "target_id"
+    target_shape = [max_sequence_length] if is_training else [1]
+    feature_spec = {
+        "input_ids":  tf.io.FixedLenFeature([max_sequence_length], tf.int64),
+        "timestamps": tf.io.FixedLenFeature([max_sequence_length], tf.int64),
+        "ratings":    tf.io.FixedLenFeature([max_sequence_length], tf.int64),
+        target_key:   tf.io.FixedLenFeature(target_shape, tf.int64),
+    }
+
+    def _parse_batch(serialized_batch: "tf.Tensor"):
+        parsed = tf.io.parse_example(serialized_batch, feature_spec)
+        input_ids  = tf.cast(parsed["input_ids"],  tf.int32)
+        timestamps = tf.cast(parsed["timestamps"], tf.int32)
+        ratings    = tf.cast(parsed["ratings"],    tf.int32)
+        if is_training:
+            target = tf.cast(parsed["target_ids"], tf.int32)
+        else:
+            target = tf.cast(tf.squeeze(parsed["target_id"], axis=-1), tf.int32)
+        return {"input_ids": input_ids, "timestamps": timestamps, "ratings": ratings}, target
+
+    return _parse_batch
 
 
 def parse_tfrecord_fn(max_sequence_length: int, is_training: bool = False) -> Callable:

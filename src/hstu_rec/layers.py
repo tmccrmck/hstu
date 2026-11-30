@@ -140,10 +140,9 @@ def _unit_sphere_xyz(latitudes, longitudes) -> np.ndarray:
 
 
 def _chord_dist_km(p1, p2):
-    """Exact great-circle distance (km) from 3D unit-sphere chord length (sub-10m float32 precision)."""
+    """Fast 3D unit-sphere chord distance (km); matches great-circle to <0.4% up to 2,000 km."""
     diff = p1 - p2
-    chord = keras.ops.sqrt(keras.ops.maximum(keras.ops.sum(keras.ops.square(diff), axis=-1), 0.0))
-    return 2.0 * 6371.0 * keras.ops.arcsin(keras.ops.clip(0.5 * chord, 0.0, 1.0))
+    return 6371.0 * keras.ops.sqrt(keras.ops.maximum(keras.ops.sum(keras.ops.square(diff), axis=-1), 0.0))
 
 
 class RelativeSpatialDistanceBias(keras.layers.Layer):
@@ -456,24 +455,18 @@ class HSTUBlock(keras.layers.Layer):
         hidden_dim = inputs_shape[-1]
         head_dim = hidden_dim // self._num_heads
 
-        def _make_proj(name: str):
-            layer = keras.layers.EinsumDense(
-                equation="btd,dnh->btnh",
-                output_shape=(None, self._num_heads, head_dim),
-                bias_axes="nh" if self._use_bias else None,
-                activation=self._activation,
-                kernel_initializer=keras.initializers.GlorotUniform(),
-                bias_initializer=keras.initializers.Zeros(),
-                dtype=self.dtype_policy,
-                name=name,
-            )
-            layer.build(inputs_shape)
-            return layer
-
-        self._u_dense = _make_proj("u_dense")
-        self._q_dense = _make_proj("q_dense")
-        self._k_dense = _make_proj("k_dense")
-        self._v_dense = _make_proj("v_dense")
+        # Fused u/q/k/v projection: 1 GEMM instead of 4 per HSTU layer
+        self._uqkv_dense = keras.layers.EinsumDense(
+            equation="btd,dqnh->btqnh",
+            output_shape=(None, 4, self._num_heads, head_dim),
+            bias_axes="qnh" if self._use_bias else None,
+            activation=self._activation,
+            kernel_initializer=keras.initializers.GlorotUniform(),
+            bias_initializer=keras.initializers.Zeros(),
+            dtype=self.dtype_policy,
+            name="uqkv_dense",
+        )
+        self._uqkv_dense.build(inputs_shape)
 
         self._dropout_layer = keras.layers.Dropout(self._dropout, name="attn_dropout")
         self._attn_layer_norm = keras.layers.LayerNormalization(
@@ -536,10 +529,8 @@ class HSTUBlock(keras.layers.Layer):
 
     def call(self, inputs, attention_mask, attention_bias=None, training: bool = False, **_):
         normed = self._input_layer_norm(inputs)
-        u = self._u_dense(normed)
-        q = self._q_dense(normed)
-        k = self._k_dense(normed)
-        v = self._v_dense(normed)
+        uqkv = self._uqkv_dense(normed)
+        u, q, k, v = uqkv[:, :, 0], uqkv[:, :, 1], uqkv[:, :, 2], uqkv[:, :, 3]
         attn_fn = self._softmax_attention if self._use_softmax_attention else self._pointwise_attention
         attn_output = attn_fn(
             q=q,
