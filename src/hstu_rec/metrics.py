@@ -42,10 +42,14 @@ class NDCGAtK(keras.metrics.Metric):
         gain = keras.ops.where(found, gain, keras.ops.zeros_like(gain))
 
         if sample_weight is not None:
-            gain = gain * keras.ops.cast(sample_weight, "float32")
+            w = keras.ops.cast(sample_weight, "float32")
+            gain = gain * w
+            count_add = keras.ops.sum(w)
+        else:
+            count_add = keras.ops.cast(keras.ops.shape(y_true)[0], "float32")
 
         self._total.assign_add(keras.ops.sum(gain))
-        self._count.assign_add(keras.ops.cast(keras.ops.shape(y_true)[0], "float32"))
+        self._count.assign_add(count_add)
 
     def result(self):
         return keras.ops.divide_no_nan(self._total, self._count)
@@ -86,10 +90,14 @@ class HRAtK(keras.metrics.Metric):
         hits_f = keras.ops.cast(hits, "float32")
 
         if sample_weight is not None:
-            hits_f = hits_f * keras.ops.cast(sample_weight, "float32")
+            w = keras.ops.cast(sample_weight, "float32")
+            hits_f = hits_f * w
+            count_add = keras.ops.sum(w)
+        else:
+            count_add = keras.ops.cast(keras.ops.shape(y_true)[0], "float32")
 
         self._total.assign_add(keras.ops.sum(hits_f))
-        self._count.assign_add(keras.ops.cast(keras.ops.shape(y_true)[0], "float32"))
+        self._count.assign_add(count_add)
 
     def result(self):
         return keras.ops.divide_no_nan(self._total, self._count)

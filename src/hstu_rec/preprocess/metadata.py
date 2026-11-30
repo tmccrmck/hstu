@@ -204,32 +204,41 @@ def write_title_embeddings(
         from sentence_transformers import SentenceTransformer
 
         st_model = SentenceTransformer(model_name)
-        vecs = st_model.encode(
-            texts,
-            batch_size=batch_size,
-            show_progress_bar=True,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-        )
+        emb_dim = int(st_model.get_sentence_embedding_dimension() or 384)
+        table = np.zeros((vocab_size + 1, emb_dim), dtype=np.float16)
+        chunk_size = 100_000
+        for start in range(0, len(texts), chunk_size):
+            chunk_texts = texts[start : start + chunk_size]
+            chunk_ids = item_ids[start : start + chunk_size]
+            vecs = st_model.encode(
+                chunk_texts,
+                batch_size=batch_size,
+                show_progress_bar=True,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+            )
+            for idx, item_id in enumerate(chunk_ids):
+                if 0 < item_id <= vocab_size:
+                    table[item_id] = vecs[idx].astype(np.float16)
     else:
         vecs = np.asarray(encode_fn(texts), dtype=np.float32)
-
-    emb_dim = int(vecs.shape[1]) if len(vecs) > 0 else 384
-    table = np.zeros((vocab_size + 1, emb_dim), dtype=np.float16)
-    for idx, item_id in enumerate(item_ids):
-        if 0 < item_id <= vocab_size:
-            table[item_id] = vecs[idx].astype(np.float16)
+        emb_dim = int(vecs.shape[1]) if len(vecs) > 0 else 384
+        table = np.zeros((vocab_size + 1, emb_dim), dtype=np.float16)
+        for idx, item_id in enumerate(item_ids):
+            if 0 < item_id <= vocab_size:
+                table[item_id] = vecs[idx].astype(np.float16)
 
     np.save(out / "item_title_embs.npy", table)
     return {"encoded": len(item_ids), "vocab_size": vocab_size, "emb_dim": emb_dim}
 
 
-def load_title_embeddings(data_dir: str | Path) -> np.ndarray:
-    """Load ``item_title_embs.npy`` as float32 ``(vocab_size + 1, emb_dim)``."""
+def load_title_embeddings(data_dir: str | Path, as_float16: bool = False) -> np.ndarray:
+    """Load ``item_title_embs.npy`` as ``(vocab_size + 1, emb_dim)``."""
     path = Path(data_dir) / "item_title_embs.npy"
     if not path.exists():
         raise FileNotFoundError(
             f"item_title_embs.npy not found in {data_dir}. "
             "Set model.use_title_embeddings: true and re-run preprocess."
         )
-    return np.load(path).astype(np.float32)
+    arr = np.load(path)
+    return arr.astype(np.float16) if as_float16 else arr.astype(np.float32)

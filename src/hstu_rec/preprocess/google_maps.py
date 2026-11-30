@@ -147,6 +147,7 @@ def load_google_maps_arrays(
                 ts = int(ts_raw)
                 if ts > 10**11:
                     ts //= 1000
+                ts = min(max(ts, 0), 2_147_483_647)
                 raw_rating = obj.get("rating")
                 rating = min(max(int(round(float(raw_rating))), 0), 5) if raw_rating is not None else 0
 
@@ -155,11 +156,33 @@ def load_google_maps_arrays(
                 t_arr.append(ts)
                 r_arr.append(rating)
 
+    del uid_map, gid_map
     u_np = np.frombuffer(u_arr, dtype=np.int32).copy()
+    del u_arr
     g_np = np.frombuffer(g_arr, dtype=np.int32).copy()
+    del g_arr
     t_np = np.frombuffer(t_arr, dtype=np.int64).copy()
+    del t_arr
     r_np = np.frombuffer(r_arr, dtype=np.int8).copy()
-    del u_arr, g_arr, t_arr, r_arr, uid_map, gid_map
+    del r_arr
+
+    # Deduplicate (user, item, timestamp) across overlapping/multi-state files
+    if len(u_np) > 1:
+        dup_order = np.lexsort((t_np, g_np, u_np))
+        u_np = u_np[dup_order]
+        g_np = g_np[dup_order]
+        t_np = t_np[dup_order]
+        r_np = r_np[dup_order]
+        del dup_order
+        dedup = np.empty(len(u_np), dtype=bool)
+        dedup[0] = True
+        dedup[1:] = (u_np[1:] != u_np[:-1]) | (g_np[1:] != g_np[:-1]) | (t_np[1:] != t_np[:-1])
+        if not dedup.all():
+            u_np = u_np[dedup]
+            g_np = g_np[dedup]
+            t_np = t_np[dedup]
+            r_np = r_np[dedup]
+        del dedup
 
     # Fast NumPy iterative k-core filtering on int32 codes
     n_items = len(gid_list)
@@ -264,24 +287,41 @@ def _build_geo_neighbors(
         [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)],
         axis=1,
     )
-    k_query = min(k + 1, len(valid_idx))
+    n_valid = len(valid_idx)
+    k_out = min(k, n_valid - 1)
+    k_query = k_out + 1
+
+    def _fill_chunk(start: int, chunk_idx: np.ndarray) -> None:
+        if chunk_idx.ndim == 1:
+            chunk_idx = chunk_idx[:, None]
+        rows = np.arange(start, start + len(chunk_idx), dtype=chunk_idx.dtype)[:, None]
+        # Exclude self explicitly (handles coincident POIs with distance-0 ties)
+        not_self = chunk_idx != rows
+        # If self wasn't in the returned k_query entries, drop the last column
+        has_self = ~np.all(not_self, axis=1)
+        out_local = np.empty((len(chunk_idx), k_out), dtype=np.int32)
+        if np.any(has_self):
+            hs_rows = chunk_idx[has_self]
+            hs_mask = not_self[has_self]
+            out_local[has_self] = hs_rows[hs_mask].reshape(-1, k_out)
+        if np.any(~has_self):
+            out_local[~has_self] = chunk_idx[~has_self, :k_out]
+        nbr_ids = valid_idx[out_local].astype(np.int32)
+        neighbors[valid_idx[start : start + len(chunk_idx)], :k_out] = nbr_ids
 
     try:
         from scipy.spatial import cKDTree
 
         tree = cKDTree(pts)
-        _, idx = tree.query(pts, k=k_query, workers=-1)
+        chunk_size = 200_000
+        for start in range(0, n_valid, chunk_size):
+            _, chunk_idx = tree.query(pts[start : start + chunk_size], k=k_query, workers=-1)
+            _fill_chunk(start, chunk_idx)
     except ImportError:
-        # Fallback for environments without scipy (e.g. small unit tests)
         dists = np.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1)
         idx = np.argsort(dists, axis=1)[:, :k_query]
+        _fill_chunk(0, idx)
 
-    if idx.ndim == 1:
-        idx = idx[:, None]
-    # Drop self (column 0) and map back to item IDs
-    nbr_local = idx[:, 1:]
-    nbr_ids = valid_idx[nbr_local].astype(np.int32)
-    neighbors[valid_idx, : nbr_ids.shape[1]] = nbr_ids
     return neighbors
 
 
@@ -321,9 +361,16 @@ def write_google_maps_metadata(
                 primary_cat = cats[0] if cats else ""
                 raw_lat = obj.get("latitude")
                 raw_lon = obj.get("longitude")
-                lat_f = float(raw_lat) if raw_lat is not None else 0.0
-                lon_f = float(raw_lon) if raw_lon is not None else 0.0
-                cell = _geo_cell(raw_lat, raw_lon, grid_deg=grid_deg)
+                lat_f = lon_f = 0.0
+                if raw_lat is not None and raw_lon is not None:
+                    try:
+                        la = float(raw_lat)
+                        lo = float(raw_lon)
+                        if np.isfinite(la) and np.isfinite(lo) and -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0:
+                            lat_f, lon_f = la, lo
+                    except (TypeError, ValueError):
+                        pass
+                cell = _geo_cell(lat_f, lon_f, grid_deg=grid_deg) if (lat_f != 0.0 or lon_f != 0.0) else ""
                 price_bucket = _parse_gmaps_price(obj.get("price"))
 
                 name = str(obj.get("name") or "").strip()

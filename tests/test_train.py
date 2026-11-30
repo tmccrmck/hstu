@@ -365,6 +365,7 @@ def test_build_model_with_spatial_bias_and_periodic_time():
 @pytest.mark.slow
 def test_geo_negatives_apply_log_q_correction():
     """Large vocab_size >> k_pool should downweight geo_neg_logits via log((V-1)/K)."""
+    import numpy as np
     from hstu_rec.losses import sampled_softmax_loss
 
     # Identical embeddings for all items so cosine similarity = 1.0 everywhere

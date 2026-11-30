@@ -20,7 +20,13 @@ def evaluate(model, test_ds) -> dict[str, float]:
     Returns:
         Dict with keys ``"hr@10"``, ``"ndcg@10"``, ``"n_users"``.
     """
-    metrics = model.evaluate(test_ds, return_dict=True, verbose=0)
+    if hasattr(model, "cache_eval_table"):
+        model.cache_eval_table()
+    try:
+        metrics = model.evaluate(test_ds, return_dict=True, verbose=0)
+    finally:
+        if hasattr(model, "clear_eval_table"):
+            model.clear_eval_table()
     n_users = int(round(float(model._hr_metric._count)))
 
     return {
@@ -43,15 +49,15 @@ def main(
     Usage::
 
         uv run evaluate \\
-            --config configs/video_games.yaml \\
-            --data   data/video_games \\
-            --model  runs/video_games/model.keras
+            --config configs/gmaps_ny.yaml \\
+            --data   data/gmaps_ny \\
+            --model  runs/gmaps_ny/model.weights.h5
     """
     if any(a is None for a in (config_path, data_dir, model_path)):
         parser = argparse.ArgumentParser(description="Evaluate HSTU recommender")
         parser.add_argument("--config", required=True, help="Path to YAML config")
         parser.add_argument("--data",   required=True, help="Directory with TFRecords")
-        parser.add_argument("--model",  required=True, help="Path to saved .keras weights")
+        parser.add_argument("--model",  required=True, help="Path to saved .weights.h5 file")
         args = parser.parse_args()
         config_path = args.config
         data_dir    = args.data
@@ -81,7 +87,7 @@ def main(
     title_embeddings = None
     if config.model.use_title_embeddings:
         from hstu_rec.preprocess.metadata import load_title_embeddings
-        title_embeddings = load_title_embeddings(data_dir)
+        title_embeddings = load_title_embeddings(data_dir, as_float16=True)
 
     model = build_model(
         vocab_size=vocab_size,

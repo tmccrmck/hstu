@@ -11,9 +11,9 @@ Spatio-temporal next-place (POI) recommender with a native Keras 3 + JAX impleme
   - **Time-of-day & day-of-week** periodic embeddings + **star-rating** action embeddings
   - **12-octave continuous Fourier `(lat, lon)`** + category/geo-cell/price + frozen `float16` **MiniLM place description** embeddings (`MISC` atmosphere/occasion tags + ratings + descriptions)
 - **Scalable All-Position Causal Training (`losses.py`)**:
-  - L2-normalised cosine sampled softmax (`tau = 0.05`) over all non-padding sequence positions
-  - **Log-Q popularity-corrected in-batch negatives** + **KD-tree hard geo-local negatives** (64 nearest POIs per venue)
-  - Tied item embeddings (`tie_weights=True`) + streaming `int32` multi-state ingestion + NumPy-native sharded TFRecords (`train-*.tfrecord`)
+  - L2-normalised cosine sampled softmax with learnable temperature `tau` (init `0.05`) over all non-padding sequence positions
+  - **Log-Q popularity-corrected in-batch negatives** + **log-Q corrected KD-tree hard geo-local negatives** (64 nearest POIs per venue)
+  - Native Keras 3 `Embedding` + streaming `int32` multi-state ingestion + NumPy-native sharded TFRecords (`train-*.tfrecord`)
 
 ## Quick Start
 

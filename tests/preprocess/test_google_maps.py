@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from hstu_rec.dataset import load_config
@@ -155,3 +156,51 @@ def test_multistate_arrays_and_configs_load(tmp_path):
     assert us_cfg.dataset.states == ["ALL"]
     assert us_cfg.dataset.num_train_shards == 64
     assert len(ne_cfg.dataset.states) == 6
+
+
+def test_build_geo_neighbors_excludes_self_on_coincident_pois():
+    from hstu_rec.preprocess.google_maps import _build_geo_neighbors
+
+    # 4 POIs sharing the exact same (lat, lon) (e.g. mall/food court) + 1 nearby
+    lats = np.array([0.0, 40.75, 40.75, 40.75, 40.75, 40.76], dtype=np.float32)
+    lons = np.array([0.0, -73.99, -73.99, -73.99, -73.99, -73.99], dtype=np.float32)
+    nbrs = _build_geo_neighbors(lats, lons, k=3)
+    assert nbrs.shape == (6, 3)
+    assert np.all(nbrs[0] == 0)
+    for item_id in range(1, 6):
+        assert item_id not in nbrs[item_id], f"POI {item_id} included itself in {nbrs[item_id]}"
+        assert np.all(nbrs[item_id] > 0)
+
+
+def test_malformed_coords_and_duplicate_reviews_handled(tmp_path):
+    # Cross-state duplicate reviews should be deduplicated before k-core
+    f1 = tmp_path / "r1.json"
+    f2 = tmp_path / "r2.json"
+    rows = [
+        {"user_id": f"u{u}", "gmap_id": f"0x1:{p}", "time": 1_600_000_000_000 + p * 1000, "rating": 5}
+        for u in range(3) for p in range(3)
+    ]
+    f1.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    f2.write_text("\n".join(json.dumps(r) for r in rows) + "\n")  # exact duplicates
+    u_np, g_np, t_np, r_np, gid_list = load_google_maps_arrays([f1, f2], min_interactions=3)
+    assert len(u_np) == 9  # 9 unique rows, not 18
+
+    # Malformed / NaN / out-of-range coordinates should safely default to (0.0, 0.0)
+    pd.DataFrame({"parent_asin": ["0x1:0", "0x1:1", "0x1:2"], "item_id": [1, 2, 3]}).to_parquet(
+        tmp_path / "item_map.parquet", index=False
+    )
+    (tmp_path / "vocab_size.txt").write_text("3")
+    meta_path = tmp_path / "meta.json"
+    meta_rows = [
+        {"gmap_id": "0x1:0", "name": "Good", "latitude": 40.71, "longitude": -74.00},
+        {"gmap_id": "0x1:1", "name": "BadStr", "latitude": "N/A", "longitude": -74.00},
+        {"gmap_id": "0x1:2", "name": "OutOfRange", "latitude": 999.0, "longitude": float("nan")},
+    ]
+    meta_path.write_text("\n".join(json.dumps(r) for r in meta_rows) + "\n")
+    write_google_maps_metadata(meta_path, tmp_path)
+    meta = load_item_metadata(tmp_path)
+    assert np.all(np.isfinite(meta["latitudes"]))
+    assert np.all(np.isfinite(meta["longitudes"]))
+    assert np.isclose(meta["latitudes"][1], 40.71)
+    assert meta["latitudes"][2] == 0.0 and meta["longitudes"][2] == 0.0
+    assert meta["latitudes"][3] == 0.0 and meta["longitudes"][3] == 0.0

@@ -48,7 +48,7 @@ Google Maps state(s) review-*_10.json.gz + meta-*.json.gz
 ## Model (`layers.py`, `losses.py`, `model.py`)
 
 ### Input & Item Representations
-- **Tied item embedding (`tie_weights=True`):** `TimestampHSTU` uses a single tied `ReversibleEmbedding` table to avoid allocating an unused 2× `reverse_embeddings` table.
+- **Single item embedding table:** `TimestampHSTU` uses a native `keras.layers.Embedding` table shared between input encoding and candidate scoring (`add_head=False`).
 - **`ItemMetadataEncoder`:** Adds projected category/geo-cell/price embeddings + **12-octave continuous Fourier `(lat, lon)`** features (`float16`, spanning ~40,000 km down to ~100 m) + frozen `float16` **MiniLM place description embeddings** (`"Name — Categories (rating, price). MISC tags. Description"`). Evaluated O(`num_sampled`) during training.
 - **Action & periodic time conditioning (input sequence only):** Learned star-rating embeddings (`1★–5★`) + `hour_of_day` (`0..23`) + `day_of_week` (`0..6`) embeddings, masked to zero on padding positions.
 
@@ -68,7 +68,7 @@ Google Maps state(s) review-*_10.json.gz + meta-*.json.gz
 - Compiled with `AdamW(weight_decay=1e-2)`, `CosineDecay` (5% linear warmup → 10% floor), optional `mixed_float16` (HSTU blocks in `float16`, cosine logits/loss in `float32`), and automatic multi-GPU **`DataParallel`** when >1 GPU is visible.
 
 ### Eval / Inference Path
-- `HSTURecommender.call(training=False)` extracts `LastNonPaddingToken`, projects `l2_norm(user_emb) @ l2_norm(full_embedding_table).T / 0.05`, adds `CandidateDistanceBias` (last-place + full-history user centroid), and masks padding column `0` to `-1e9`.
+- `HSTURecommender.call(training=False)` extracts `LastNonPaddingToken`, projects `l2_norm(user_emb) @ l2_norm(full_embedding_table).T / self.temperature` (with a precomputed cached table in `evaluate.py`), adds user-conditioned `CandidateDistanceBias` (last-place + full-history user centroid), and masks padding column `0` to `-1e9`.
 - `evaluate.py` runs JIT-compiled `model.evaluate()` for full-catalogue **HR@10** and **NDCG@10** (`metrics.py`, backend-agnostic `keras.ops`).
 
 ## Scaling to All 51 US States (~2.5M POIs, ~250M Reviews)

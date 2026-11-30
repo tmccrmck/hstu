@@ -138,6 +138,17 @@ class HSTURecommender(keras.Model):
         self._loss_tracker = keras.metrics.Mean(name="loss")
         self._ndcg_metric = NDCGAtK(k=10)
         self._hr_metric = HRAtK(k=10)
+        self._cached_norm_table = None
+
+    def cache_eval_table(self) -> None:
+        """Precompute and cache L2-normalized full item embeddings for fast static eval."""
+        self._cached_norm_table = to_replicated_tensor(
+            l2_normalize(self.full_embedding_table()), dtype="float32"
+        )
+
+    def clear_eval_table(self) -> None:
+        """Release cached eval embedding table."""
+        self._cached_norm_table = None
 
     @property
     def temperature(self):
@@ -196,7 +207,11 @@ class HSTURecommender(keras.Model):
             return l2_normalize(seq_out)
 
         user_emb = l2_normalize(self.last_token(seq_out, input_ids))
-        norm_table = l2_normalize(self.full_embedding_table())
+        norm_table = (
+            self._cached_norm_table
+            if self._cached_norm_table is not None
+            else l2_normalize(self.full_embedding_table())
+        )
         logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / self.temperature
         if self.cand_dist_bias is not None:
             logits = logits + keras.ops.cast(

@@ -18,7 +18,6 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
 REPO_URL = "https://github.com/tmccrmck/hstu.git"
 REPO_DIR = Path("/tmp/hstu")
-MOUNTED_DATA_DIR = Path("/kaggle/input/hstu-rec-gmaps-ny-preprocess/data/gmaps_ny")
 FALLBACK_DATA_DIR = Path("/tmp/data/gmaps_ny")
 OUT_DIR = Path("/kaggle/working")
 CONFIG_PATH = "configs/gmaps_ny.yaml"

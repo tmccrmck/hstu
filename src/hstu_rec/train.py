@@ -76,7 +76,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
     title_embeddings = None
     if config.model.use_title_embeddings:
         from hstu_rec.preprocess.metadata import load_title_embeddings
-        title_embeddings = load_title_embeddings(data_dir)
+        title_embeddings = load_title_embeddings(data_dir, as_float16=True)
 
     model = build_model(
         vocab_size=vocab_size,
@@ -115,7 +115,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         train_ds,
         validation_data=val_ds,
         steps_per_epoch=config.training.steps_per_loop,
-        epochs=config.training.train_steps // config.training.steps_per_loop,
+        epochs=max(1, config.training.train_steps // config.training.steps_per_loop),
         validation_steps=config.training.steps_per_eval,
         callbacks=[
             keras.callbacks.ModelCheckpoint(

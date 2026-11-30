@@ -183,6 +183,7 @@ def write_tfrecords_from_arrays(
     i_s = item_ids_all[order]
     t_s = t_np[order]
     r_s = r_np[order]
+    del order, item_ids_all
 
     boundaries = np.flatnonzero(np.diff(u_s)) + 1
     starts = np.concatenate(([0], boundaries))
@@ -227,7 +228,7 @@ def write_tfrecords_from_arrays(
             train_ts = ts[:-2]
             train_rat = rat[:-2]
             if len(train_seq) >= 2:
-                for iid in train_seq[1:]:
+                for iid in train_seq[1:][-max_seq_len:]:
                     train_counts[iid] += 1.0
                 train_writers[user_idx % len(train_writers)].write(
                     _make_train_example(

@@ -96,18 +96,18 @@ def sampled_softmax_loss(
     )
 
     flat_anchors = keras.ops.reshape(anchor_ids, (-1,)) if anchor_ids is not None else None
-    clat = clon = cv = None
+    cpts = cv = user_tables = None
     if cand_dist_bias is not None and anchor_ids is not None:
         if len(anchor_ids.shape) == 2:
-            clat_2d, clon_2d, cv_2d = cand_dist_bias.prefix_centroids(anchor_ids)
-            clat = keras.ops.reshape(clat_2d, (-1,))
-            clon = keras.ops.reshape(clon_2d, (-1,))
+            cpts_2d, cv_2d = cand_dist_bias.prefix_centroids(anchor_ids)
+            cpts = keras.ops.reshape(cpts_2d, (-1, 3))
             cv = keras.ops.reshape(cv_2d, (-1,))
+        user_tables = cand_dist_bias.precompute_user_tables(flat_user)
         true_logits = true_logits + cand_dist_bias.score_pairs(
-            flat_anchors, flat_targets, clat=clat, clon=clon, cv=cv, user_emb=flat_user
+            flat_anchors, flat_targets, cpts=cpts, cv=cv, user_tables=user_tables
         )
         neg_logits = neg_logits + cand_dist_bias.score_matrix(
-            flat_anchors, neg_ids, clat=clat, clon=clon, cv=cv, user_emb=flat_user
+            flat_anchors, neg_ids, cpts=cpts, cv=cv, user_tables=user_tables
         )
 
     neg_logits = keras.ops.where(accidental_hits, -1e9, neg_logits)
@@ -128,7 +128,7 @@ def sampled_softmax_loss(
         )
         if cand_dist_bias is not None:
             geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
-                flat_anchors, geo_neg_ids, clat=clat, clon=clon, cv=cv, user_emb=flat_user
+                flat_anchors, geo_neg_ids, cpts=cpts, cv=cv, user_tables=user_tables
             )
         # Log-Q importance-sampling correction relative to uniform prior 1/(V-1):
         # each geo draw has q_geo = 1/k_pool, so subtract log((V-1) / k_pool)
