@@ -104,10 +104,10 @@ def sampled_softmax_loss(
             clon = keras.ops.reshape(clon_2d, (-1,))
             cv = keras.ops.reshape(cv_2d, (-1,))
         true_logits = true_logits + cand_dist_bias.score_pairs(
-            flat_anchors, flat_targets, clat=clat, clon=clon, cv=cv
+            flat_anchors, flat_targets, clat=clat, clon=clon, cv=cv, user_emb=flat_user
         )
         neg_logits = neg_logits + cand_dist_bias.score_matrix(
-            flat_anchors, neg_ids, clat=clat, clon=clon, cv=cv
+            flat_anchors, neg_ids, clat=clat, clon=clon, cv=cv, user_emb=flat_user
         )
 
     neg_logits = keras.ops.where(accidental_hits, -1e9, neg_logits)
@@ -128,7 +128,7 @@ def sampled_softmax_loss(
         )
         if cand_dist_bias is not None:
             geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
-                flat_anchors, geo_neg_ids, clat=clat, clon=clon, cv=cv
+                flat_anchors, geo_neg_ids, clat=clat, clon=clon, cv=cv, user_emb=flat_user
             )
         # Log-Q importance-sampling correction relative to uniform prior 1/(V-1):
         # each geo draw has q_geo = 1/k_pool, so subtract log((V-1) / k_pool)

@@ -100,7 +100,10 @@ class HSTURecommender(keras.Model):
         )
         self.cand_dist_bias = (
             CandidateDistanceBias(
-                item_metadata["latitudes"], item_metadata["longitudes"], name="cand_dist_bias"
+                item_metadata["latitudes"],
+                item_metadata["longitudes"],
+                model_dim=model_dim,
+                name="cand_dist_bias",
             )
             if (use_candidate_distance_bias and has_coords)
             else None
@@ -196,7 +199,9 @@ class HSTURecommender(keras.Model):
         norm_table = l2_normalize(self.full_embedding_table())
         logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / self.temperature
         if self.cand_dist_bias is not None:
-            logits = logits + keras.ops.cast(self.cand_dist_bias(input_ids), "float32")
+            logits = logits + keras.ops.cast(
+                self.cand_dist_bias(input_ids, user_emb=user_emb), "float32"
+            )
         batch_size = keras.ops.shape(logits)[0]
         pad_col = keras.ops.full((batch_size, 1), -1e9, dtype="float32")
         return keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
