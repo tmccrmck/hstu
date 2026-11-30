@@ -1,0 +1,107 @@
+"""Stage 2 Kaggle TPU kernel: train + evaluate HSTU on all 51 US states Google Maps data.
+
+Uses Kaggle's 8-core TPU v5e VM (native JAX + mixed_bfloat16 + Keras DataParallel)
+reading preprocessed GZIP TFRecords + KD-tree + MiniLM embeddings from
+``trentmccormick/hstu-rec-gmaps-us-preprocess``.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+os.environ["KERAS_BACKEND"] = "jax"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+os.environ["JAX_COMPILATION_CACHE_DIR"] = "/tmp/jax_cache"
+
+REPO_URL = "https://github.com/tmccrmck/hstu.git"
+REPO_DIR = Path("/tmp/hstu")
+OUT_DIR = Path("/kaggle/working")
+CONFIG_PATH = "configs/gmaps_us.yaml"
+
+
+def run(cmd: list[str], cwd: Path | None = None, check: bool = True, env: dict | None = None) -> int:
+    t0 = time.perf_counter()
+    print(f"\n>>> {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, cwd=cwd, env=env)
+    print(f"<<< exit={proc.returncode} ({time.perf_counter() - t0:.1f}s)", flush=True)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}")
+    return proc.returncode
+
+
+def find_mounted_data_dir() -> Path:
+    matches = list(Path("/kaggle/input").rglob("vocab_size.txt"))
+    if not matches:
+        print("Contents of /kaggle/input:", list(Path("/kaggle/input").rglob("*"))[:30], flush=True)
+        raise FileNotFoundError("Could not find vocab_size.txt under /kaggle/input")
+    return matches[0].parent
+
+
+def main() -> None:
+    # Verify all 8 TPU v5e cores are active (python-tpuvm ships JAX + libtpu pre-installed)
+    check_tpu = subprocess.run(
+        [sys.executable, "-c", "import jax; devs = jax.devices(); print('JAX devices:', devs); assert jax.default_backend() == 'tpu' and len(devs) >= 8"],
+    )
+    if check_tpu.returncode != 0:
+        run([
+            sys.executable, "-m", "pip", "install", "-q",
+            "jax[tpu]", "-f", "https://storage.googleapis.com/jax-releases/libtpu_releases.html",
+        ])
+        run([
+            sys.executable, "-c",
+            "import jax; devs = jax.devices(); print('Post-pip JAX devices:', devs); "
+            "assert jax.default_backend() == 'tpu' and len(devs) >= 8, f'Expected 8 TPU cores, got {devs}'",
+        ])
+
+    if not REPO_DIR.exists():
+        run(["git", "clone", REPO_URL, str(REPO_DIR)])
+    run(["git", "log", "-1", "--oneline"], cwd=REPO_DIR)
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = f"{REPO_DIR}/src"
+
+    data_dir = find_mounted_data_dir()
+    print(f"Using pre-mounted 51-state US data: {data_dir}", flush=True)
+
+    # Train across all 8 TPU v5e cores via Keras DataParallel
+    run(
+        [sys.executable, "-c", f"from hstu_rec.train import main; main('{CONFIG_PATH}', '{data_dir}')"],
+        cwd=REPO_DIR,
+        env=env,
+    )
+
+    # Full-catalogue evaluation over 50,000 US test users (~2.5M POIs)
+    weights_path = REPO_DIR / "runs" / "gmaps_us" / "model.weights.h5"
+    run(
+        [
+            sys.executable, "-c",
+            f"from hstu_rec.evaluate import main; main('{CONFIG_PATH}', '{data_dir}', '{weights_path}', max_eval_users=50000)",
+        ],
+        cwd=REPO_DIR,
+        env=env,
+    )
+
+    # Sample nationwide recommendations
+    run(
+        [
+            sys.executable, "-c",
+            "import pandas as pd; from hstu_rec.recommend import main; "
+            f"tdf = pd.read_parquet('{data_dir}/item_titles.parquet'); "
+            "sample = tdf[tdf['title'].str.contains('Coffee|Pizza|Mexican', case=False, na=False)].head(3); "
+            "print('Input history:'); "
+            "[print('  -', r.title) for r in sample.itertuples()]; "
+            f"main('{CONFIG_PATH}', '{data_dir}', '{weights_path}', ','.join(sample['parent_asin']), top_k=10)",
+        ],
+        cwd=REPO_DIR,
+        check=False,
+        env=env,
+    )
+
+    if weights_path.exists():
+        shutil.copy2(weights_path, OUT_DIR / "gmaps_us_tpu_model.weights.h5")
+
+
+if __name__ == "__main__":
+    main()

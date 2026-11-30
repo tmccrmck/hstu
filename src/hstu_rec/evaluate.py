@@ -4,26 +4,16 @@ import argparse
 from pathlib import Path
 
 
-def evaluate(model, test_ds) -> dict[str, float]:
-    """Compute HR@10 and NDCG@10 over an entire test dataset.
+def evaluate(model, test_ds, steps: int | None = None) -> dict[str, float]:
+    """Compute HR@10 and NDCG@10 over an entire test dataset (or ``steps`` batches).
 
     Uses ``model.evaluate()`` so the forward pass and metric updates are
     JIT-compiled on the JAX backend instead of running eager per-batch.
-
-    Args:
-        model: Compiled ``HSTURecommender``.  Called with ``training=False``
-               so it returns full ``(batch, vocab_size+1)`` logits.
-        test_ds: ``tf.data.Dataset`` yielding ``(x_dict, y)`` batches.
-                 Should NOT be repeated — iteration stops naturally at
-                 the end of the dataset.
-
-    Returns:
-        Dict with keys ``"hr@10"``, ``"ndcg@10"``, ``"n_users"``.
     """
     if hasattr(model, "cache_eval_table"):
         model.cache_eval_table()
     try:
-        metrics = model.evaluate(test_ds, return_dict=True, verbose=0)
+        metrics = model.evaluate(test_ds, steps=steps, return_dict=True, verbose=0)
     finally:
         if hasattr(model, "clear_eval_table"):
             model.clear_eval_table()
@@ -40,11 +30,12 @@ def main(
     config_path: str | None = None,
     data_dir: str | None = None,
     model_path: str | None = None,
+    max_eval_users: int | None = None,
 ) -> None:
     """CLI entry point for evaluation.
 
     Rebuilds the model architecture from config, loads saved weights, then
-    runs HR@10 and NDCG@10 over the full test split.
+    runs HR@10 and NDCG@10 over the full test split (or ``max_eval_users``).
 
     Usage::
 
@@ -58,10 +49,12 @@ def main(
         parser.add_argument("--config", required=True, help="Path to YAML config")
         parser.add_argument("--data",   required=True, help="Directory with TFRecords")
         parser.add_argument("--model",  required=True, help="Path to saved .weights.h5 file")
+        parser.add_argument("--max-eval-users", type=int, default=None, help="Optional cap on test users evaluated")
         args = parser.parse_args()
         config_path = args.config
         data_dir    = args.data
         model_path  = args.model
+        max_eval_users = args.max_eval_users
 
     import keras
     import numpy as np
@@ -116,8 +109,14 @@ def main(
     model(dummy, training=False)
     model.load_weights(model_path)
 
-    test_ds = make_data_factory(config, data_dir, "test").make()
-    results = evaluate(model, test_ds)
+    test_factory = make_data_factory(config, data_dir, "test")
+    steps = (
+        max(1, max_eval_users // test_factory.batch_size)
+        if max_eval_users is not None
+        else None
+    )
+    test_ds = test_factory.make()
+    results = evaluate(model, test_ds, steps=steps)
 
     print(f"Test users evaluated : {results['n_users']}")
     print(f"HR@10                : {results['hr@10']:.4f}")

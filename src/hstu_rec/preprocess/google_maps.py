@@ -99,6 +99,8 @@ def _open_json_lines(path: Path):
 def load_google_maps_arrays(
     json_paths: str | Path | list[str | Path],
     min_interactions: int,
+    download_cache_dir: str | Path | None = None,
+    cleanup_downloads: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
     """Stream one or more Google Local ``.json`` / ``.json.gz`` files into compact NumPy arrays.
 
@@ -108,7 +110,7 @@ def load_google_maps_arrays(
     Returns:
         ``(u_np, g_np, t_np, r_np, gid_list)`` after iterative k-core filtering.
     """
-    paths = [Path(json_paths)] if isinstance(json_paths, (str, Path)) else [Path(p) for p in json_paths]
+    sources = [json_paths] if isinstance(json_paths, (str, Path)) else list(json_paths)
     uid_map: dict[str, int] = {}
     gid_map: dict[str, int] = {}
     n_users = 0
@@ -119,7 +121,15 @@ def load_google_maps_arrays(
     t_arr = array.array("q")
     r_arr = array.array("b")
 
-    for path in paths:
+    for src in sources:
+        src_str = str(src)
+        downloaded = src_str.startswith(("http://", "https://"))
+        if downloaded:
+            if download_cache_dir is None:
+                raise ValueError("download_cache_dir is required when passing URLs")
+            path = download_gz(src_str, download_cache_dir)
+        else:
+            path = Path(src)
         with _open_json_lines(path) as f:
             for line in f:
                 line = line.strip()
@@ -155,6 +165,8 @@ def load_google_maps_arrays(
                 g_arr.append(g_code)
                 t_arr.append(ts)
                 r_arr.append(rating)
+        if downloaded and cleanup_downloads and path.exists():
+            path.unlink()
 
     del uid_map, gid_map
     u_np = np.frombuffer(u_arr, dtype=np.int32).copy()
@@ -330,12 +342,14 @@ def write_google_maps_metadata(
     output_dir: str | Path,
     grid_deg: float = 0.01,
     max_cells: int = 65536,
+    download_cache_dir: str | Path | None = None,
+    cleanup_downloads: bool = False,
 ) -> dict[str, int]:
     """Build ``item_metadata.npz`` (including lat/lon + KD-tree neighbors) and ``item_titles.parquet``."""
-    paths = (
-        [Path(meta_json_paths)]
+    sources = (
+        [meta_json_paths]
         if isinstance(meta_json_paths, (str, Path))
-        else [Path(p) for p in meta_json_paths]
+        else list(meta_json_paths)
     )
     out = Path(output_dir)
     item_df = pd.read_parquet(out / "item_map.parquet")
@@ -343,7 +357,15 @@ def write_google_maps_metadata(
     vocab_size = int((out / "vocab_size.txt").read_text().strip())
 
     raw_records: dict[int, tuple[str, str, str, int, float, float]] = {}
-    for meta_path in paths:
+    for src in sources:
+        src_str = str(src)
+        downloaded = src_str.startswith(("http://", "https://"))
+        if downloaded:
+            if download_cache_dir is None:
+                raise ValueError("download_cache_dir is required when passing URLs")
+            meta_path = download_gz(src_str, download_cache_dir)
+        else:
+            meta_path = Path(src)
         with _open_json_lines(meta_path) as f:
             for line in f:
                 line = line.strip()
@@ -401,6 +423,8 @@ def write_google_maps_metadata(
                     rich_title = f"{rich_title}. {desc}" if rich_title else desc
 
                 raw_records[item_id] = (primary_cat, cell, rich_title, price_bucket, lat_f, lon_f)
+        if downloaded and cleanup_downloads and meta_path.exists():
+            meta_path.unlink()
 
     cat_counts: dict[str, int] = {}
     cell_counts: dict[str, int] = {}

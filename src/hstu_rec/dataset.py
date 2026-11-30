@@ -17,6 +17,7 @@ class DatasetConfig:
     states: list[str] | None = None
     num_train_shards: int = 1
     max_geo_cells: int = 65536
+    tfrecord_compression: str = ""
 
 
 @dataclasses.dataclass
@@ -49,6 +50,7 @@ class TrainingConfig:
     num_geo_negatives: int = 0
     mixed_precision: str | None = None
     steps_per_execution: int = 1
+    eval_batch_size: int | None = None
 
 
 @dataclasses.dataclass
@@ -71,12 +73,14 @@ class TFRecordDataFactory:
     max_sequence_length: int
     is_training: bool
     drop_remainder: bool | None = None
+    compression_type: str = ""
 
     def make(self) -> "tf.data.Dataset":
         import tensorflow as tf  # lazy import
 
         ds = tf.data.TFRecordDataset(
             tf.data.Dataset.list_files(self.path, shuffle=self.is_training),
+            compression_type=self.compression_type or None,
             num_parallel_reads=tf.data.AUTOTUNE,
         )
         if self.is_training:
@@ -172,11 +176,17 @@ def make_data_factory(config: Config, data_dir: str, split: str) -> TFRecordData
         path = f"{data_dir}/train-*.tfrecord"
     else:
         path = f"{data_dir}/{split}.tfrecord"
+    bs = (
+        config.training.batch_size
+        if split == "train"
+        else (config.training.eval_batch_size or config.training.batch_size)
+    )
     return TFRecordDataFactory(
         path=path,
-        batch_size=config.training.batch_size,
+        batch_size=bs,
         max_sequence_length=config.model.max_sequence_length,
         is_training=(split == "train"),
+        compression_type=config.dataset.tfrecord_compression,
     )
 
 

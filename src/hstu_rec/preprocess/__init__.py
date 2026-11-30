@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 from hstu_rec.dataset import load_config
 from hstu_rec.preprocess import download as _download
@@ -64,26 +65,35 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
                     f"(dim={tstats['emb_dim']})"
                 )
     elif fmt == "google_maps":
+        import tempfile
         review_urls, meta_urls = _google_maps.resolve_google_maps_urls(
             states=config.dataset.states,
             review_url=config.dataset.review_url,
             meta_url=config.dataset.meta_url,
         )
-        gz_paths = [_google_maps.download_gz(u, output_dir) for u in review_urls]
+        multi_state = len(review_urls) > 1
+        cache_root = Path(tempfile.gettempdir()) / f"gmaps_cache_{config.dataset.name}" if multi_state else output_dir
         u_np, g_np, t_np, r_np, gid_list = _google_maps.load_google_maps_arrays(
-            gz_paths, min_interactions=config.dataset.min_interactions
+            review_urls,
+            min_interactions=config.dataset.min_interactions,
+            download_cache_dir=cache_root,
+            cleanup_downloads=multi_state,
         )
         _tfrecords.write_tfrecords_from_arrays(
             u_np, g_np, t_np, r_np, gid_list,
             max_seq_len=config.model.max_sequence_length,
             output_dir=output_dir,
             num_train_shards=config.dataset.num_train_shards,
+            compression=config.dataset.tfrecord_compression,
         )
 
         if meta_urls:
-            meta_gz_paths = [_google_maps.download_gz(u, output_dir) for u in meta_urls]
             stats = _google_maps.write_google_maps_metadata(
-                meta_gz_paths, output_dir, max_cells=config.dataset.max_geo_cells
+                meta_urls,
+                output_dir,
+                max_cells=config.dataset.max_geo_cells,
+                download_cache_dir=cache_root,
+                cleanup_downloads=multi_state,
             )
             print(
                 f"Google Maps metadata matched {stats['matched']}/{stats['vocab_size']} places "

@@ -132,6 +132,7 @@ def write_tfrecords_from_arrays(
     max_seq_len: int,
     output_dir: str | Path,
     num_train_shards: int = 1,
+    compression: str = "",
 ) -> None:
     """Memory-efficient NumPy-native TFRecord writer (scales to all 51 US states).
 
@@ -189,16 +190,17 @@ def write_tfrecords_from_arrays(
     starts = np.concatenate(([0], boundaries))
     ends = np.concatenate((boundaries, [len(u_s)]))
 
+    writer_opts = tf.io.TFRecordOptions(compression_type=compression) if compression else None
     train_counts = np.zeros(vocab_size + 1, dtype=np.float64)
     if num_train_shards <= 1:
-        train_writers = [tf.io.TFRecordWriter(str(out / "train.tfrecord"))]
+        train_writers = [tf.io.TFRecordWriter(str(out / "train.tfrecord"), options=writer_opts)]
     else:
         train_writers = [
-            tf.io.TFRecordWriter(str(out / f"train-{s:03d}.tfrecord"))
+            tf.io.TFRecordWriter(str(out / f"train-{s:03d}.tfrecord"), options=writer_opts)
             for s in range(num_train_shards)
         ]
-    val_writer = tf.io.TFRecordWriter(str(out / "val.tfrecord"))
-    test_writer = tf.io.TFRecordWriter(str(out / "test.tfrecord"))
+    val_writer = tf.io.TFRecordWriter(str(out / "val.tfrecord"), options=writer_opts)
+    test_writer = tf.io.TFRecordWriter(str(out / "test.tfrecord"), options=writer_opts)
 
     try:
         for user_idx, (st, en) in enumerate(zip(starts, ends)):

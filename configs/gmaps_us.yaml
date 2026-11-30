@@ -5,6 +5,7 @@ dataset:
   min_interactions: 10
   num_train_shards: 64
   max_geo_cells: 65536
+  tfrecord_compression: GZIP
 
 model:
   vocab_size: null
@@ -13,7 +14,7 @@ model:
   num_heads: 8
   num_layers: 4
   dropout: 0.2
-  learning_rate: 0.001
+  learning_rate: 0.002
   use_timestamps: true
   use_periodic_time: true
   use_spatial_bias: true
@@ -23,11 +24,14 @@ model:
   use_title_embeddings: true
 
 training:
-  batch_size: 128
-  train_steps: 100000
-  steps_per_eval: 250
-  steps_per_loop: 1000
+  batch_size: 512
+  eval_batch_size: 64
+  train_steps: 50000
+  steps_per_eval: 100
+  steps_per_loop: 5000
   model_dir: runs/gmaps_us
-  num_sampled: 2048
+  num_sampled: 1024
   use_in_batch_negatives: true
-  num_geo_negatives: 16
+  num_geo_negatives: 4
+  mixed_precision: mixed_bfloat16
+  steps_per_execution: 50
