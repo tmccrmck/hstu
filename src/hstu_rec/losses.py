@@ -26,6 +26,7 @@ def sampled_softmax_loss(
     cand_dist_bias=None,
     geo_neighbors=None,
     num_geo_negatives: int = 0,
+    item_bias=None,
 ):
     """Sampled softmax loss with L2-normalised cosine similarity.
 
@@ -96,18 +97,26 @@ def sampled_softmax_loss(
     )
 
     flat_anchors = keras.ops.reshape(anchor_ids, (-1,)) if anchor_ids is not None else None
+    seq_ids = anchor_ids if (anchor_ids is not None and len(anchor_ids.shape) == 2) else None
     cpts = cv = user_tables = None
+    if item_bias is not None:
+        true_logits = true_logits + keras.ops.expand_dims(
+            keras.ops.take(item_bias, flat_targets, axis=0), axis=-1
+        )
+        neg_logits = neg_logits + keras.ops.expand_dims(
+            keras.ops.take(item_bias, neg_ids, axis=0), axis=0
+        )
     if cand_dist_bias is not None and anchor_ids is not None:
-        if len(anchor_ids.shape) == 2:
-            cpts_2d, cv_2d = cand_dist_bias.prefix_centroids(anchor_ids)
+        if seq_ids is not None:
+            cpts_2d, cv_2d = cand_dist_bias.prefix_centroids(seq_ids)
             cpts = keras.ops.reshape(cpts_2d, (-1, 3))
             cv = keras.ops.reshape(cv_2d, (-1,))
         user_tables = cand_dist_bias.precompute_user_tables(flat_user)
         true_logits = true_logits + cand_dist_bias.score_pairs(
-            flat_anchors, flat_targets, cpts=cpts, cv=cv, user_tables=user_tables
+            flat_anchors, flat_targets, cpts=cpts, cv=cv, user_tables=user_tables, seq_ids=seq_ids
         )
         neg_logits = neg_logits + cand_dist_bias.score_matrix(
-            flat_anchors, neg_ids, cpts=cpts, cv=cv, user_tables=user_tables
+            flat_anchors, neg_ids, cpts=cpts, cv=cv, user_tables=user_tables, seq_ids=seq_ids
         )
 
     neg_logits = keras.ops.where(accidental_hits, -1e9, neg_logits)
@@ -126,9 +135,11 @@ def sampled_softmax_loss(
             keras.ops.sum(keras.ops.expand_dims(flat_user, axis=1) * geo_neg_emb, axis=-1)
             / temp
         )
+        if item_bias is not None:
+            geo_neg_logits = geo_neg_logits + keras.ops.take(item_bias, geo_neg_ids, axis=0)
         if cand_dist_bias is not None:
             geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
-                flat_anchors, geo_neg_ids, cpts=cpts, cv=cv, user_tables=user_tables
+                flat_anchors, geo_neg_ids, cpts=cpts, cv=cv, user_tables=user_tables, seq_ids=seq_ids
             )
         # Log-Q importance-sampling correction relative to uniform prior 1/(V-1):
         # each geo draw has q_geo = 1/k_pool, so subtract log((V-1) / k_pool)

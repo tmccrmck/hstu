@@ -145,20 +145,35 @@ def _chord_dist_km(p1, p2):
     return 6371.0 * keras.ops.sqrt(keras.ops.maximum(keras.ops.sum(keras.ops.square(diff), axis=-1), 0.0))
 
 
-class RelativeSpatialDistanceBias(keras.layers.Layer):
-    """Log-bucketed pairwise great-circle distance attention bias ``(B, L, L)``."""
+def _causal_cummin(x):
+    """Hillis-Steele parallel prefix minimum along axis=1 in ceil(log2(L)) steps."""
+    seq_len = x.shape[1]
+    out = x
+    step = 1
+    while step < seq_len:
+        pad_width = [(0, 0), (step, 0)] + [(0, 0)] * (len(x.shape) - 2)
+        shifted = keras.ops.pad(out[:, :-step], pad_width, constant_values=1e9)
+        out = keras.ops.minimum(out, shifted)
+        step *= 2
+    return out
 
-    def __init__(self, latitudes, longitudes, num_buckets: int = 32, **kwargs):
+
+class RelativeSpatialDistanceBias(keras.layers.Layer):
+    """Per-head log-bucketed pairwise distance attention bias ``(B, H, L, L)`` (or ``(B, L, L)``)."""
+
+    def __init__(self, latitudes, longitudes, num_buckets: int = 32, num_heads: int = 1, **kwargs):
         super().__init__(**kwargs)
         self._num_buckets = num_buckets
+        self._num_heads = num_heads
         lats = np.asarray(latitudes, dtype=np.float32)
         lons = np.asarray(longitudes, dtype=np.float32)
         self._pts = to_replicated_tensor(_unit_sphere_xyz(lats, lons), dtype="float32")
         self._valid = to_replicated_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
 
     def build(self, input_shape):
+        shape = (self._num_heads, self._num_buckets + 1) if self._num_heads > 1 else (self._num_buckets + 1,)
         self._dist_w = self.add_weight(
-            shape=(self._num_buckets + 1,),
+            shape=shape,
             initializer=keras.initializers.RandomNormal(mean=0.0, stddev=0.02),
             trainable=True,
             name="dist_w",
@@ -175,11 +190,14 @@ class RelativeSpatialDistanceBias(keras.layers.Layer):
             keras.ops.expand_dims(valid, 2), keras.ops.expand_dims(valid, 1)
         )
         buckets = keras.ops.where(pair_valid, buckets, keras.ops.zeros_like(buckets))
+        if self._num_heads > 1:
+            # take(..., axis=-1) -> (H, B, L, L), transpose -> (B, H, L, L)
+            return keras.ops.transpose(keras.ops.take(self._dist_w, buckets, axis=-1), (1, 0, 2, 3))
         return keras.ops.take(self._dist_w, buckets, axis=0)
 
 
 class CandidateDistanceBias(keras.layers.Layer):
-    """User-conditioned log-bucketed great-circle distance logit bias (last-place + causal user centroid)."""
+    """User-conditioned multi-modal distance logit bias (last-place + centroid + min-to-history)."""
 
     def __init__(self, latitudes, longitudes, num_buckets: int = 32, model_dim: int | None = None, **kwargs):
         super().__init__(**kwargs)
@@ -200,40 +218,46 @@ class CandidateDistanceBias(keras.layers.Layer):
             trainable=True,
             name="centroid_dist_w",
         )
+        self._min_dist_w = self.add_weight(
+            shape=(self._num_buckets + 1,),
+            initializer="zeros",
+            trainable=True,
+            name="min_dist_w",
+        )
         if model_dim is not None:
-            self._user_dist_proj = keras.layers.Dense(
-                self._num_buckets + 1,
-                use_bias=False,
-                kernel_initializer="zeros",
-                dtype="float32",
-                name="user_dist_proj",
-            )
-            self._user_dist_proj.build((None, model_dim))
-            self._user_centroid_proj = keras.layers.Dense(
-                self._num_buckets + 1,
-                use_bias=False,
-                kernel_initializer="zeros",
-                dtype="float32",
-                name="user_centroid_proj",
-            )
-            self._user_centroid_proj.build((None, model_dim))
+            def _make_user_proj(name: str):
+                layer = keras.layers.Dense(
+                    self._num_buckets + 1,
+                    use_bias=False,
+                    kernel_initializer="zeros",
+                    dtype="float32",
+                    name=name,
+                )
+                layer.build((None, model_dim))
+                return layer
+
+            self._user_dist_proj = _make_user_proj("user_dist_proj")
+            self._user_centroid_proj = _make_user_proj("user_centroid_proj")
+            self._user_min_dist_proj = _make_user_proj("user_min_dist_proj")
             bucket_mask = np.ones((1, self._num_buckets + 1), dtype=np.float32)
             bucket_mask[0, 0] = 0.0
             self._valid_bucket_mask = to_replicated_tensor(bucket_mask, dtype="float32")
         else:
             self._user_dist_proj = None
             self._user_centroid_proj = None
+            self._user_min_dist_proj = None
             self._valid_bucket_mask = None
         self.built = True
 
     def precompute_user_tables(self, user_emb):
-        """Precompute ``(dist_table, centroid_table)`` of shape ``(N, B+1)`` once per step."""
+        """Precompute ``(dist_table, centroid_table, min_dist_table)`` of shape ``(N, B+1)`` once per step."""
         if user_emb is None or self._user_dist_proj is None:
-            return None, None
+            return None, None, None
         u = keras.ops.cast(user_emb, "float32")
         dist_t = keras.ops.expand_dims(self._dist_w, axis=0) + self._user_dist_proj(u) * self._valid_bucket_mask
         cent_t = keras.ops.expand_dims(self._centroid_dist_w, axis=0) + self._user_centroid_proj(u) * self._valid_bucket_mask
-        return dist_t, cent_t
+        min_t = keras.ops.expand_dims(self._min_dist_w, axis=0) + self._user_min_dist_proj(u) * self._valid_bucket_mask
+        return dist_t, cent_t, min_t
 
     def _lookup_bias(self, base_w, user_proj, buckets, user_emb=None, table=None):
         """Look up ``base_w[buckets]`` plus optional user-conditioned residual."""
@@ -261,15 +285,18 @@ class CandidateDistanceBias(keras.layers.Layer):
         cv = keras.ops.greater(keras.ops.squeeze(cnt, axis=-1), 0.0)
         return cpts, cv
 
-    def _buckets_from_pts(self, p1, v1, p2, v2):
-        dist_km = _chord_dist_km(p1, p2)
+    def _buckets_from_dist(self, dist_km, pair_valid):
         buckets = keras.ops.floor(keras.ops.log2(1.0 + dist_km * 10.0)) + 1.0
         buckets = keras.ops.cast(keras.ops.clip(buckets, 1.0, float(self._num_buckets)), "int32")
-        pair_valid = keras.ops.logical_and(v1, v2)
         return keras.ops.where(pair_valid, buckets, keras.ops.zeros_like(buckets))
 
-    def score_pairs(self, anchor_ids, target_ids, cpts=None, cv=None, user_emb=None, user_tables=None):
-        dist_t, cent_t = user_tables if user_tables is not None else (None, None)
+    def _buckets_from_pts(self, p1, v1, p2, v2):
+        return self._buckets_from_dist(_chord_dist_km(p1, p2), keras.ops.logical_and(v1, v2))
+
+    def score_pairs(
+        self, anchor_ids, target_ids, cpts=None, cv=None, user_emb=None, user_tables=None, seq_ids=None
+    ):
+        dist_t, cent_t, min_t = user_tables if user_tables is not None else (None, None, None)
         p1 = keras.ops.take(self._pts, anchor_ids, axis=0)
         v1 = keras.ops.take(self._valid, anchor_ids, axis=0)
         p2 = keras.ops.take(self._pts, target_ids, axis=0)
@@ -281,10 +308,29 @@ class CandidateDistanceBias(keras.layers.Layer):
             bias = bias + self._lookup_bias(
                 self._centroid_dist_w, self._user_centroid_proj, cb, user_emb=user_emb, table=cent_t
             )
+        if seq_ids is not None:
+            # Causal min distance from target_ids[b, i] to any valid history item seq_ids[b, t <= i]
+            seq_len = seq_ids.shape[1]
+            h_pts = keras.ops.take(self._pts, seq_ids, axis=0)    # (B, L, 3)
+            h_v = keras.ops.take(self._valid, seq_ids, axis=0)    # (B, L)
+            t_pts = keras.ops.reshape(p2, (-1, seq_len, 3))       # (B, L, 3)
+            t_v = keras.ops.reshape(v2, (-1, seq_len))            # (B, L)
+            d_all = _chord_dist_km(keras.ops.expand_dims(t_pts, 2), keras.ops.expand_dims(h_pts, 1))  # (B, L, L)
+            causal = keras.ops.tril(keras.ops.ones((seq_len, seq_len), dtype="bool"))
+            valid_ht = keras.ops.logical_and(keras.ops.expand_dims(h_v, 1), keras.ops.expand_dims(causal, 0))
+            d_masked = keras.ops.where(valid_ht, d_all, keras.ops.full_like(d_all, 1e9))
+            min_d = keras.ops.reshape(keras.ops.min(d_masked, axis=2), (-1,))
+            min_v = keras.ops.logical_and(keras.ops.reshape(keras.ops.any(valid_ht, axis=2), (-1,)), v2)
+            mb = self._buckets_from_dist(min_d, min_v)
+            bias = bias + self._lookup_bias(
+                self._min_dist_w, self._user_min_dist_proj, mb, user_emb=user_emb, table=min_t
+            )
         return keras.ops.expand_dims(bias, axis=-1)
 
-    def score_matrix(self, anchor_ids, cand_ids, cpts=None, cv=None, user_emb=None, user_tables=None):
-        dist_t, cent_t = user_tables if user_tables is not None else (None, None)
+    def score_matrix(
+        self, anchor_ids, cand_ids, cpts=None, cv=None, user_emb=None, user_tables=None, seq_ids=None
+    ):
+        dist_t, cent_t, min_t = user_tables if user_tables is not None else (None, None, None)
         p1 = keras.ops.expand_dims(keras.ops.take(self._pts, anchor_ids, axis=0), 1)
         v1 = keras.ops.expand_dims(keras.ops.take(self._valid, anchor_ids, axis=0), 1)
         p2 = keras.ops.expand_dims(keras.ops.take(self._pts, cand_ids, axis=0), 0)
@@ -298,10 +344,27 @@ class CandidateDistanceBias(keras.layers.Layer):
             bias = bias + self._lookup_bias(
                 self._centroid_dist_w, self._user_centroid_proj, cb, user_emb=user_emb, table=cent_t
             )
+        if seq_ids is not None:
+            # O(B * L * M) causal min via 6-step Hillis-Steele prefix scan
+            h_pts = keras.ops.take(self._pts, seq_ids, axis=0)    # (B, L, 3)
+            h_v = keras.ops.take(self._valid, seq_ids, axis=0)    # (B, L)
+            c_pts = keras.ops.take(self._pts, cand_ids, axis=0)   # (M, 3)
+            d_blm = _chord_dist_km(
+                keras.ops.expand_dims(h_pts, 2), keras.ops.reshape(c_pts, (1, 1, -1, 3))
+            )  # (B, L, M)
+            d_blm = keras.ops.where(keras.ops.expand_dims(h_v, 2), d_blm, keras.ops.full_like(d_blm, 1e9))
+            min_d = keras.ops.reshape(_causal_cummin(d_blm), (-1, keras.ops.shape(cand_ids)[0]))
+            min_v = keras.ops.logical_and(keras.ops.less(min_d, 1e8), v2)
+            mb = self._buckets_from_dist(min_d, min_v)
+            bias = bias + self._lookup_bias(
+                self._min_dist_w, self._user_min_dist_proj, mb, user_emb=user_emb, table=min_t
+            )
         return bias
 
-    def score_per_pos(self, anchor_ids, cand_ids_2d, cpts=None, cv=None, user_emb=None, user_tables=None):
-        dist_t, cent_t = user_tables if user_tables is not None else (None, None)
+    def score_per_pos(
+        self, anchor_ids, cand_ids_2d, cpts=None, cv=None, user_emb=None, user_tables=None, seq_ids=None
+    ):
+        dist_t, cent_t, min_t = user_tables if user_tables is not None else (None, None, None)
         p1 = keras.ops.expand_dims(keras.ops.take(self._pts, anchor_ids, axis=0), 1)
         v1 = keras.ops.expand_dims(keras.ops.take(self._valid, anchor_ids, axis=0), 1)
         p2 = keras.ops.take(self._pts, cand_ids_2d, axis=0)
@@ -315,10 +378,37 @@ class CandidateDistanceBias(keras.layers.Layer):
             bias = bias + self._lookup_bias(
                 self._centroid_dist_w, self._user_centroid_proj, cb, user_emb=user_emb, table=cent_t
             )
+        if seq_ids is not None:
+            seq_len = seq_ids.shape[1]
+            g = cand_ids_2d.shape[1]
+            h_pts = keras.ops.take(self._pts, seq_ids, axis=0)    # (B, L, 3)
+            h_v = keras.ops.take(self._valid, seq_ids, axis=0)    # (B, L)
+            g_pts = keras.ops.reshape(p2, (-1, seq_len, g, 3))    # (B, L, G, 3)
+            # (B, L, 1, G, 3) - (B, 1, L, 1, 3) -> (B, L, L, G)
+            d_all = _chord_dist_km(
+                keras.ops.expand_dims(g_pts, 2),
+                keras.ops.expand_dims(keras.ops.expand_dims(h_pts, 1), 3),
+            )
+            causal = keras.ops.tril(keras.ops.ones((seq_len, seq_len), dtype="bool"))
+            valid_ht = keras.ops.expand_dims(
+                keras.ops.logical_and(keras.ops.expand_dims(h_v, 1), keras.ops.expand_dims(causal, 0)),
+                axis=-1,
+            )
+            d_masked = keras.ops.where(valid_ht, d_all, keras.ops.full_like(d_all, 1e9))
+            min_d = keras.ops.reshape(keras.ops.min(d_masked, axis=2), (-1, g))
+            min_v = keras.ops.logical_and(keras.ops.less(min_d, 1e8), v2)
+            mb = self._buckets_from_dist(min_d, min_v)
+            bias = bias + self._lookup_bias(
+                self._min_dist_w, self._user_min_dist_proj, mb, user_emb=user_emb, table=min_t
+            )
         return bias
 
-    def score_all(self, anchor_ids, cpts=None, cv=None, user_emb=None, user_tables=None):
-        dist_t, cent_t = user_tables if user_tables is not None else (None, None)
+    def score_all(
+        self, anchor_ids, cpts=None, cv=None, user_emb=None, user_tables=None, seq_ids=None
+    ):
+        if user_tables is None and user_emb is not None and self._user_dist_proj is not None:
+            user_tables = self.precompute_user_tables(user_emb)
+        dist_t, cent_t, min_t = user_tables if user_tables is not None else (None, None, None)
         p1 = keras.ops.expand_dims(keras.ops.take(self._pts, anchor_ids, axis=0), 1)
         v1 = keras.ops.expand_dims(keras.ops.take(self._valid, anchor_ids, axis=0), 1)
         p2 = keras.ops.expand_dims(self._pts, 0)
@@ -331,6 +421,30 @@ class CandidateDistanceBias(keras.layers.Layer):
             )
             bias = bias + self._lookup_bias(
                 self._centroid_dist_w, self._user_centroid_proj, cb, user_emb=user_emb, table=cent_t
+            )
+        if seq_ids is not None:
+            # O(B * V) memory via fori_loop over L history steps
+            seq_len = keras.ops.shape(seq_ids)[1]
+            h_pts = keras.ops.take(self._pts, seq_ids, axis=0)    # (B, L, 3)
+            h_v = keras.ops.take(self._valid, seq_ids, axis=0)    # (B, L)
+            init_min = keras.ops.full(
+                (keras.ops.shape(anchor_ids)[0], keras.ops.shape(self._pts)[0]),
+                1e9,
+                dtype="float32",
+            )
+
+            def _step(t, cur_min):
+                pt_t = keras.ops.expand_dims(h_pts[:, t, :], 1)   # (B, 1, 3)
+                v_t = keras.ops.expand_dims(h_v[:, t], 1)         # (B, 1)
+                d_t = _chord_dist_km(pt_t, p2)                    # (B, V)
+                d_t = keras.ops.where(v_t, d_t, keras.ops.full_like(d_t, 1e9))
+                return keras.ops.minimum(cur_min, d_t)
+
+            min_d = keras.ops.fori_loop(0, seq_len, _step, init_min)
+            min_v = keras.ops.logical_and(keras.ops.less(min_d, 1e8), v2)
+            mb = self._buckets_from_dist(min_d, min_v)
+            bias = bias + self._lookup_bias(
+                self._min_dist_w, self._user_min_dist_proj, mb, user_emb=user_emb, table=min_t
             )
         return bias
 
@@ -350,33 +464,38 @@ class CandidateDistanceBias(keras.layers.Layer):
             cpts=cpts_2d[:, -1, :],
             cv=cv_2d[:, -1],
             user_emb=user_emb,
+            seq_ids=inputs,
         )
 
 
 class RelativePositionalBias(keras.layers.Layer):
-    """Learnable relative positional bias ``(1, L, L)`` for HSTU attention."""
+    """Per-head learnable relative positional bias ``(1, H, L, L)`` (or ``(1, L, L)``)."""
 
-    def __init__(self, initializer=None, **kwargs):
+    def __init__(self, initializer=None, num_heads: int = 1, **kwargs):
         super().__init__(**kwargs)
         self._initializer = initializer or keras.initializers.RandomNormal(mean=0.0, stddev=0.02)
+        self._num_heads = num_heads
 
     def build(self, inputs_shape) -> None:
+        n = inputs_shape[-1]
+        shape = (self._num_heads, 2 * n - 1) if self._num_heads > 1 else (2 * n - 1,)
         self._pos_biases = self.add_weight(
-            shape=(2 * inputs_shape[-1] - 1,),
+            shape=shape,
             initializer=self._initializer,
             trainable=True,
         )
 
     def call(self, inputs):
         n = keras.ops.shape(inputs)[-1]
-        tiled = keras.ops.tile(keras.ops.pad(self._pos_biases[: 2 * n - 1], [[0, n]]), (n,))
-        full = keras.ops.reshape(tiled[..., :-n], (1, n, 3 * n - 2))
-        excess = (2 * n - 1) // 2
-        return full[:, :, excess : excess + n]
+        pos = keras.ops.arange(n, dtype="int32")
+        rel_idx = keras.ops.expand_dims(pos, 1) - keras.ops.expand_dims(pos, 0) + (n - 1)
+        if self._num_heads > 1:
+            return keras.ops.expand_dims(keras.ops.take(self._pos_biases, rel_idx, axis=-1), axis=0)
+        return keras.ops.expand_dims(keras.ops.take(self._pos_biases, rel_idx, axis=0), axis=0)
 
 
 class RelativeBucketedTimeAndPositionBasedBias(keras.layers.Layer):
-    """Strictly causal relative log-bucketed timestamp + positional attention bias ``(B, L, L)``."""
+    """Strictly causal per-head relative log-bucketed timestamp + positional attention bias."""
 
     def __init__(
         self,
@@ -384,24 +503,26 @@ class RelativeBucketedTimeAndPositionBasedBias(keras.layers.Layer):
         bucketization_fn=default_time_bucketization,
         ts_initializer=None,
         position_bias_layer: RelativePositionalBias | None = None,
+        num_heads: int = 1,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self._num_buckets = num_buckets
         self._bucketization_fn = bucketization_fn
+        self._num_heads = num_heads
         self._ts_initializer = ts_initializer or keras.initializers.RandomNormal(mean=0.0, stddev=0.02)
-        self._positional_bias = position_bias_layer or RelativePositionalBias()
+        self._positional_bias = position_bias_layer or RelativePositionalBias(num_heads=num_heads)
 
     def build(self, inputs_shape) -> None:
+        shape = (self._num_heads, self._num_buckets + 1) if self._num_heads > 1 else (self._num_buckets + 1,)
         self._ts_w = self.add_weight(
-            shape=(self._num_buckets + 1,),
+            shape=shape,
             initializer=self._ts_initializer,
             trainable=True,
         )
 
     def time_bias(self, inputs):
         # Strictly causal pairwise delta t_i - t_j (matches eval/serving with no future leakage)
-        b_size, n = keras.ops.shape(inputs)
         diff = keras.ops.expand_dims(inputs, axis=2) - keras.ops.expand_dims(inputs, axis=1)
         buckets = keras.ops.clip(
             self._bucketization_fn(diff),
@@ -409,8 +530,9 @@ class RelativeBucketedTimeAndPositionBasedBias(keras.layers.Layer):
             x_max=self._num_buckets,
         )
         buckets = keras.ops.cast(buckets, "int32")
-        rel_ts_bias = keras.ops.take(self._ts_w, buckets, axis=0)
-        return keras.ops.reshape(rel_ts_bias, (b_size, n, n))
+        if self._num_heads > 1:
+            return keras.ops.transpose(keras.ops.take(self._ts_w, buckets, axis=-1), (1, 0, 2, 3))
+        return keras.ops.take(self._ts_w, buckets, axis=0)
 
     def call(self, inputs):
         if self._positional_bias is not None:
@@ -492,9 +614,12 @@ class HSTUBlock(keras.layers.Layer):
 
         qk_attn = keras.ops.einsum("bthd,bshd->bhts", q, k)
         if attention_bias is not None:
-            qk_attn = qk_attn + keras.ops.cast(
-                keras.ops.expand_dims(attention_bias, axis=1), keras.ops.dtype(qk_attn)
+            bias_4d = (
+                keras.ops.expand_dims(attention_bias, axis=1)
+                if len(attention_bias.shape) == 3
+                else attention_bias
             )
+            qk_attn = qk_attn + keras.ops.cast(bias_4d, keras.ops.dtype(qk_attn))
         qk_attn = keras.ops.silu(qk_attn)
         if not self._scaled_pointwise_attn:
             qk_attn = qk_attn / keras.ops.cast(keras.ops.shape(q)[1], keras.ops.dtype(qk_attn))
@@ -513,9 +638,12 @@ class HSTUBlock(keras.layers.Layer):
         q = keras.ops.divide(q, keras.ops.cast(q_head_dim**0.5, keras.ops.dtype(q)))
         qk_attn = keras.ops.einsum("bthd,bshd->bhts", q, k)
         if attention_bias is not None:
-            qk_attn = qk_attn + keras.ops.cast(
-                keras.ops.expand_dims(attention_bias, axis=1), keras.ops.dtype(qk_attn)
+            bias_4d = (
+                keras.ops.expand_dims(attention_bias, axis=1)
+                if len(attention_bias.shape) == 3
+                else attention_bias
             )
+            qk_attn = qk_attn + keras.ops.cast(bias_4d, keras.ops.dtype(qk_attn))
         large_neg = -3e4 if keras.backend.standardize_dtype(keras.ops.dtype(qk_attn)) == "float16" else -1e9
         qk_attn = keras.ops.where(
             keras.ops.expand_dims(keras.ops.cast(attention_mask, "bool"), axis=1),

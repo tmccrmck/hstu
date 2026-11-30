@@ -93,7 +93,10 @@ class HSTURecommender(keras.Model):
         )
         self.spatial_bias = (
             RelativeSpatialDistanceBias(
-                item_metadata["latitudes"], item_metadata["longitudes"], name="spatial_bias"
+                item_metadata["latitudes"],
+                item_metadata["longitudes"],
+                num_heads=num_heads,
+                name="spatial_bias",
             )
             if (use_spatial_bias and has_coords)
             else None
@@ -109,7 +112,7 @@ class HSTURecommender(keras.Model):
             else None
         )
         self.time_bias = (
-            RelativeBucketedTimeAndPositionBasedBias(name="time_bias")
+            RelativeBucketedTimeAndPositionBasedBias(num_heads=num_heads, name="time_bias")
             if use_timestamps
             else None
         )
@@ -133,6 +136,13 @@ class HSTURecommender(keras.Model):
             trainable=True,
             dtype="float32",
             name="log_temperature",
+        )
+        self.item_bias = self.add_weight(
+            shape=(self._vocab_size_with_pad,),
+            initializer="zeros",
+            trainable=True,
+            dtype="float32",
+            name="item_bias",
         )
         self._seed_generator = keras.random.SeedGenerator()
         self._loss_tracker = keras.metrics.Mean(name="loss")
@@ -212,7 +222,10 @@ class HSTURecommender(keras.Model):
             if self._cached_norm_table is not None
             else l2_normalize(self.full_embedding_table())
         )
-        logits = keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / self.temperature
+        logits = (
+            keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / self.temperature
+            + keras.ops.expand_dims(self.item_bias, axis=0)
+        )
         if self.cand_dist_bias is not None:
             logits = logits + keras.ops.cast(
                 self.cand_dist_bias(input_ids, user_emb=user_emb), "float32"
@@ -238,6 +251,7 @@ class HSTURecommender(keras.Model):
                 cand_dist_bias=self.cand_dist_bias,
                 geo_neighbors=self._geo_neighbors_tensor,
                 num_geo_negatives=self._num_geo_negatives,
+                item_bias=self.item_bias,
             )
         else:
             loss = keras.ops.mean(
