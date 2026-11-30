@@ -152,7 +152,7 @@ class HSTURecommender(keras.Model):
 
     @property
     def temperature(self):
-        return keras.ops.clip(keras.ops.exp(self._log_temp), 0.01, 0.2)
+        return keras.ops.clip(keras.ops.exp(self._log_temp), 0.03, 0.2)
 
     @property
     def embedding_table(self):

@@ -23,9 +23,9 @@ model:
 
 training:
   batch_size: 256
-  train_steps: 25000
+  train_steps: 12500
   steps_per_eval: 100
-  steps_per_loop: 2500
+  steps_per_loop: 1250
   model_dir: runs/gmaps_ny
   num_sampled: 1000
   use_in_batch_negatives: true
