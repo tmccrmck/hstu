@@ -102,11 +102,11 @@ def main() -> None:
     cfg = yaml.safe_load((REPO_DIR / CONFIG_PATH).read_text())
     cfg["model"]["learning_rate"] = 0.002
     cfg["training"]["batch_size"] = 512
-    cfg["training"]["train_steps"] = 12500      # 6.4M sequences (~10.15 epochs over 630k NY users!)
-    cfg["training"]["steps_per_loop"] = 1250    # 10 validations
+    cfg["training"]["train_steps"] = 6250       # 3.2M sequences (~5.1 epochs over 630k NY users, matches NY v8!)
+    cfg["training"]["steps_per_loop"] = 1250    # 5 validations (1 per epoch)
     cfg["training"]["steps_per_eval"] = 50      # 25,600 val users per eval
     cfg["training"]["steps_per_execution"] = 50
-    cfg["training"]["num_sampled"] = 1024       # multiple of 128 for TPU MXU
+    cfg["training"]["num_sampled"] = 512        # multiple of 128 for TPU MXU
     cfg["training"]["num_geo_negatives"] = 4
     cfg["training"]["mixed_precision"] = "mixed_bfloat16"
     tpu_cfg = Path("/tmp/gmaps_ny_tpu.yaml")
