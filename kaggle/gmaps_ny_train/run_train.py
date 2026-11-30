@@ -45,17 +45,11 @@ def main() -> None:
         run([sys.executable, "-m", "pip", "install", "-q", "jax[cuda12]"])
 
     if not REPO_DIR.exists():
-        run(["git", "clone", "--recurse-submodules", REPO_URL, str(REPO_DIR)])
+        run(["git", "clone", REPO_URL, str(REPO_DIR)])
     run(["git", "log", "-1", "--oneline"], cwd=REPO_DIR)
 
-    run([
-        sys.executable, "-m", "pip", "install", "-q",
-        "fiddle", "clu", "chex", "einops", "jaxtyping",
-        "keras-hub", "orbax-checkpoint", "optax", "flax",
-    ])
-
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"{REPO_DIR}/vendor/RecML:{REPO_DIR}/src"
+    env["PYTHONPATH"] = f"{REPO_DIR}/src"
 
     if RUN_TESTS:
         run([sys.executable, "-m", "pip", "install", "-q", "pytest", "pytest-timeout"])

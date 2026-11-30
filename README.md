@@ -1,6 +1,6 @@
 # HSTU Google Maps POI Recommender
 
-Spatio-temporal next-place (POI) recommender built on Google's [RecML](https://github.com/AI-Hypercomputer/RecML) HSTU architecture (Keras 3 + JAX backend), trained on [UCSD Google Local Data (Google Maps)](https://mcauleylab.ucsd.edu/) from single states up to all 51 US states.
+Spatio-temporal next-place (POI) recommender with a native Keras 3 + JAX implementation of the [HSTU](https://arxiv.org/abs/2402.17152) architecture, trained on [UCSD Google Local Data (Google Maps)](https://mcauleylab.ucsd.edu/) from single states up to all 51 US states.
 
 *(Secondary loaders for Amazon Reviews 2023 and MovieLens-1M/20M are also preserved in `src/hstu_rec/preprocess/`.)*
 
@@ -66,7 +66,6 @@ src/hstu_rec/
     filter.py       Amazon Reviews 2023 loader (secondary)
     movielens.py    MovieLens-1M / 20M loader (secondary)
 tests/            Fast (default) and slow (@pytest.mark.slow) pytest suites
-vendor/RecML/     Google RecML git submodule
 ```
 
 ## Running Tests

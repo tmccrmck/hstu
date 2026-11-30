@@ -4,12 +4,12 @@ from __future__ import annotations
 import math
 
 import keras
-from recml.layers.keras.hstu import RelativeBucketedTimeAndPositionBasedBias
 
 from hstu_rec.layers import (
     CandidateDistanceBias,
     ItemMetadataEncoder,
     LastNonPaddingToken,
+    RelativeBucketedTimeAndPositionBasedBias,
     RelativeSpatialDistanceBias,
     TimestampHSTU,
     to_replicated_tensor,

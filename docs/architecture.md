@@ -48,14 +48,14 @@ Google Maps state(s) review-*_10.json.gz + meta-*.json.gz
 ## Model (`layers.py`, `losses.py`, `model.py`)
 
 ### Input & Item Representations
-- **Tied item embedding (`tie_weights=True`):** Overrides upstream RecML's `tie_weights=False` in `TimestampHSTU` to avoid allocating an unused 2× `reverse_embeddings` table.
+- **Tied item embedding (`tie_weights=True`):** `TimestampHSTU` uses a single tied `ReversibleEmbedding` table to avoid allocating an unused 2× `reverse_embeddings` table.
 - **`ItemMetadataEncoder`:** Adds projected category/geo-cell/price embeddings + **12-octave continuous Fourier `(lat, lon)`** features (`float16`, spanning ~40,000 km down to ~100 m) + frozen `float16` **MiniLM place description embeddings** (`"Name — Categories (rating, price). MISC tags. Description"`). Evaluated O(`num_sampled`) during training.
 - **Action & periodic time conditioning (input sequence only):** Learned star-rating embeddings (`1★–5★`) + `hour_of_day` (`0..23`) + `day_of_week` (`0..6`) embeddings, masked to zero on padding positions.
 
 ### Spatio-Temporal Attention Biases
-- **`RelativeBucketedTimeAndPositionBasedBias`:** Log-bucketed pairwise time deltas `(B, L, L)`.
+- **`RelativeBucketedTimeAndPositionBasedBias`:** Log-bucketed pairwise time deltas `(B, L, L)` + learnable relative positional bias.
 - **`RelativeSpatialDistanceBias`:** Log2-bucketed pairwise Haversine distance `(B, L, L)` between visited places.
-- **`TimestampHSTU`:** Subclass of RecML's `HSTU` that fixes three upstream issues: (1) forwards `attention_bias` to each `HSTUBlock`, (2) removes the duplicate pre-block `self.final_norm` call, and (3) sets `tie_weights=True`.
+- **`TimestampHSTU` / `HSTUBlock`:** Self-contained native Keras 3 HSTU encoder in `layers.py` (gated pointwise SiLU attention, `attention_bias` forwarding, `tie_weights=True`, single final `LayerNormalization`).
 
 ### Training Path (All-Position Causal Sampled Softmax)
 - `HSTURecommender.call(training=True)` returns L2-normalized representations at all positions `(B, L, D)`.
@@ -70,13 +70,6 @@ Google Maps state(s) review-*_10.json.gz + meta-*.json.gz
 ### Eval / Inference Path
 - `HSTURecommender.call(training=False)` extracts `LastNonPaddingToken`, projects `l2_norm(user_emb) @ l2_norm(full_embedding_table).T / 0.05`, adds `CandidateDistanceBias` (last-place + full-history user centroid), and masks padding column `0` to `-1e9`.
 - `evaluate.py` runs JIT-compiled `model.evaluate()` for full-catalogue **HR@10** and **NDCG@10** (`metrics.py`, backend-agnostic `keras.ops`).
-
-## Known Issues in Upstream RecML (`vendor/RecML/recml/layers/keras/hstu.py`)
-
-Worked around locally in `TimestampHSTU` ([layers.py](file:///Users/trent/Workspace/hstu/src/hstu_rec/layers.py)):
-1. **`self.final_norm` called twice (lines 601 and 616)** — pre-block call omitted in `TimestampHSTU`.
-2. **`HSTU.call()` does not forward `attention_bias`** — forwarded in `TimestampHSTU`.
-3. **`tie_weights=False` hardcoded on `ReversibleEmbedding` (line 527)** — overridden to `tie_weights=True` in `TimestampHSTU`.
 
 ## Scaling to All 51 US States (~2.5M POIs, ~250M Reviews)
 

@@ -11,19 +11,8 @@ dependencies = [
     "pyyaml>=6.0",
     "pyarrow>=16.0",
     "requests>=2.32",
+    "scipy>=1.11",
     "tqdm>=4.67",
-    # RecML transitive deps (RecML itself is on PYTHONPATH via .env)
-    "absl-py>=2.0",
-    "orbax-checkpoint>=0.11",
-    "optax>=0.2",
-    "fiddle>=0.3",
-    "keras-hub>=0.20",
-    "clu",
-    "chex",
-    "einops",
-    "flax",
-    "jaxtyping",
-    "tensorflow-datasets",
 ]
 
 [project.scripts]
@@ -42,7 +31,7 @@ packages = ["src/hstu_rec"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["vendor/RecML", "src"]
+pythonpath = ["src"]
 markers = ["slow: tests that import TensorFlow/JAX/Keras (skip locally, run on GPU machine)"]
 addopts = "-m 'not slow'"
 

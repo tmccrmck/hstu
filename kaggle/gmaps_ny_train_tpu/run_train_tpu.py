@@ -81,17 +81,10 @@ def main() -> None:
     ], check=False)
 
     if not REPO_DIR.exists():
-        run(["git", "clone", "--recurse-submodules", REPO_URL, str(REPO_DIR)])
+        run(["git", "clone", REPO_URL, str(REPO_DIR)])
     run(["git", "log", "-1", "--oneline"], cwd=REPO_DIR)
 
-    run([
-        sys.executable, "-m", "pip", "install", "-q",
-        "-c", "/tmp/tpu_constraints.txt",
-        "fiddle", "clu", "chex", "einops", "jaxtyping",
-        "keras-hub", "orbax-checkpoint", "optax", "flax",
-    ])
-
-    # Fail fast if TPU is not active after pip install
+    # Fail fast if TPU is not active
     run([
         sys.executable, "-c",
         "import jax; devs = jax.devices(); print('Post-pip JAX devices:', devs); "
@@ -99,7 +92,7 @@ def main() -> None:
     ])
 
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"{REPO_DIR}/vendor/RecML:{REPO_DIR}/src"
+    env["PYTHONPATH"] = f"{REPO_DIR}/src"
 
     data_dir = find_mounted_data_dir()
     print(f"Using pre-mounted data: {data_dir}", flush=True)
