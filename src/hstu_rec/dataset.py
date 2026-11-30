@@ -51,6 +51,7 @@ class TrainingConfig:
     mixed_precision: str | None = None
     steps_per_execution: int = 1
     eval_batch_size: int | None = None
+    shard_embeddings: bool = False
 
 
 @dataclasses.dataclass

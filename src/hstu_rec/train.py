@@ -46,15 +46,27 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         keras.mixed_precision.set_global_policy(config.training.mixed_precision)
         print(f"Mixed precision policy: {config.training.mixed_precision}")
 
-    # Auto-enable data-parallel sharding across all visible GPUs/TPUs on JAX backend
+    # Auto-enable multi-device sharding across all visible GPUs/TPUs on JAX backend
     num_devices = 1
     devices = keras.distribution.list_devices()
     if len(devices) > 1:
-        keras.distribution.set_distribution(
-            keras.distribution.DataParallel(devices=devices)
-        )
         num_devices = len(devices)
-        print(f"Enabled DataParallel across {num_devices} devices: {devices}")
+        if config.training.shard_embeddings:
+            mesh = keras.distribution.DeviceMesh(
+                shape=(num_devices,), axis_names=["model"], devices=devices
+            )
+            layout_map = keras.distribution.LayoutMap(mesh)
+            # Shard item_embedding (and its AdamW moments) along model_dim (always divisible by 2/4/8)
+            layout_map[".*item_embedding/embeddings"] = (None, "model")
+            keras.distribution.set_distribution(
+                keras.distribution.ModelParallel(layout_map=layout_map, batch_dim_name="model")
+            )
+            print(f"Enabled ModelParallel (sharded embeddings + data-parallel batch) across {num_devices} devices: {devices}")
+        else:
+            keras.distribution.set_distribution(
+                keras.distribution.DataParallel(devices=devices)
+            )
+            print(f"Enabled DataParallel across {num_devices} devices: {devices}")
 
     vocab_size_path = Path(data_dir) / "vocab_size.txt"
     if not vocab_size_path.exists():

@@ -36,6 +36,21 @@ def to_replicated_tensor(arr, dtype: str):
     return t
 
 
+def to_sharded_tensor(arr, dtype: str, axis: int = -1):
+    """Shard a static 2D lookup table along ``axis`` when ModelParallel is active, else replicate."""
+    t = keras.ops.convert_to_tensor(arr, dtype=dtype)
+    dist = keras.distribution.distribution()
+    if dist is not None and hasattr(dist, "device_mesh") and dist.device_mesh is not None:
+        mesh = dist.device_mesh
+        ax = axis % len(t.shape)
+        axes = [None] * len(t.shape)
+        if isinstance(dist, keras.distribution.ModelParallel) and t.shape[ax] % mesh.shape[0] == 0:
+            axes[ax] = mesh.axis_names[0]
+        layout = keras.distribution.TensorLayout(axes=tuple(axes), device_mesh=mesh)
+        t = keras.distribution.distribute_tensor(t, layout)
+    return t
+
+
 class LastNonPaddingToken(keras.layers.Layer):
     """Extract the hidden state at the last non-padding position (padding ID = 0)."""
 
@@ -97,7 +112,7 @@ class ItemMetadataEncoder(keras.layers.Layer):
             self._geo_fourier = to_replicated_tensor(fourier, dtype=table_dtype)
             self.geo_proj = keras.layers.Dense(out_dim, use_bias=False, name="geo_proj")
         if self._has_titles:
-            self._title_embs = to_replicated_tensor(title_embs, dtype=table_dtype)
+            self._title_embs = to_sharded_tensor(title_embs, dtype=table_dtype, axis=1)
             self.title_proj = keras.layers.Dense(out_dim, use_bias=False, name="title_proj")
 
     def call(self, item_ids):

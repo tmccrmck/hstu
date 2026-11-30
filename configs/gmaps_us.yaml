@@ -35,3 +35,4 @@ training:
   num_geo_negatives: 4
   mixed_precision: mixed_bfloat16
   steps_per_execution: 50
+  shard_embeddings: true
