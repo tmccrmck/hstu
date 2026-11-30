@@ -1,6 +1,6 @@
 {
-  "id": "trentmccormick/google-maps-ny-tpu",
-  "title": "Google Maps NY TPU",
+  "id": "trentmccormick/hstu-rec-gmaps-ny-tpu-v9",
+  "title": "HSTU Rec GMaps NY TPU v9",
   "code_file": "run_train_tpu.ipynb",
   "language": "python",
   "kernel_type": "notebook",
