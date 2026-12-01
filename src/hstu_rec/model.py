@@ -12,13 +12,15 @@ from hstu_rec.layers import (
     RelativeBucketedTimeAndPositionBasedBias,
     RelativeSpatialDistanceBias,
     TimestampHSTU,
+    _TrainableOnlySerializationMixin,
+    add_static_table,
     to_replicated_tensor,
 )
 from hstu_rec.losses import l2_normalize, sampled_softmax_loss
 from hstu_rec.metrics import HRAtK, NDCGAtK
 
 
-class HSTURecommender(keras.Model):
+class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
     """Spatio-temporal HSTU recommender with all-position sampled softmax and NDCG@10/HR@10."""
 
     def __init__(
@@ -51,12 +53,12 @@ class HSTURecommender(keras.Model):
         self._num_geo_negatives = num_geo_negatives
 
         self._probs_tensor = (
-            to_replicated_tensor(item_probs, dtype="float32")
+            add_static_table(self, "item_probs", item_probs, dtype="float32")
             if item_probs is not None
             else None
         )
         self._geo_neighbors_tensor = (
-            to_replicated_tensor(item_metadata["geo_neighbors"], dtype="int32")
+            add_static_table(self, "geo_neighbors", item_metadata["geo_neighbors"], dtype="int32")
             if (
                 item_metadata is not None
                 and "geo_neighbors" in item_metadata

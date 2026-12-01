@@ -56,8 +56,10 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
                 shape=(num_devices,), axis_names=["model"], devices=devices
             )
             layout_map = keras.distribution.LayoutMap(mesh)
-            # Shard item_embedding (and its AdamW moments) along model_dim (always divisible by 2/4/8)
+            # Shard large 2D lookup tables along last axis (all divisible by 2/4/8)
             layout_map[".*item_embedding/embeddings"] = (None, "model")
+            layout_map[".*title_embs"] = (None, "model")
+            layout_map[".*geo_neighbors"] = (None, "model")
             keras.distribution.set_distribution(
                 keras.distribution.ModelParallel(layout_map=layout_map, batch_dim_name="model")
             )

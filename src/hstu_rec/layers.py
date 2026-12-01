@@ -24,6 +24,39 @@ def default_time_bucketization(tensor, bucket_size: float = 0.301):
     return keras.ops.cast(keras.ops.floor(keras.ops.log(clipped) / bucket_size), "int32")
 
 
+def add_static_table(layer: keras.layers.Layer, name: str, arr, dtype: str):
+    """Register a large frozen lookup table as a non-trainable ``keras.Variable``.
+
+    Prevents JAX/XLA from capturing multi-GB lookup tables as inline MLIR constants
+    (which would duplicate them ~8x in CPU RAM during compilation and OOM).
+    Also automatically respects Keras ``ModelParallel`` ``LayoutMap`` sharding.
+    """
+    arr_np = np.asarray(arr, dtype=dtype if dtype != "bfloat16" else np.float32)
+
+    def _init(shape, dtype=None):
+        return keras.ops.convert_to_tensor(arr_np, dtype=dtype)
+
+    return layer.add_weight(
+        name=name,
+        shape=arr_np.shape,
+        dtype=dtype,
+        initializer=_init,
+        trainable=False,
+    )
+
+
+class _TrainableOnlySerializationMixin:
+    """Save/load only trainable own variables; static tables are reloaded from disk."""
+
+    def save_own_variables(self, store):
+        for i, v in enumerate(self._trainable_variables):
+            store[str(i)] = v.numpy()
+
+    def load_own_variables(self, store):
+        for i, v in enumerate(self._trainable_variables):
+            v.assign(store[str(i)])
+
+
 def to_replicated_tensor(arr, dtype: str):
     """Convert array to tensor replicated across the active Keras DeviceMesh (if any)."""
     t = keras.ops.convert_to_tensor(arr, dtype=dtype)
@@ -67,11 +100,11 @@ class LastNonPaddingToken(keras.layers.Layer):
         return keras.ops.sum(inputs * one_hot, axis=1)
 
 
-class ItemMetadataEncoder(keras.layers.Layer):
+class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
     """Maps item IDs to projected category, geo, and/or MiniLM title embeddings.
 
-    Keeps frozen ``title_embs`` in ``float16`` on device and casts to ``float32``
-    only on gathered rows to halve VRAM at multi-million POI scale.
+    Keeps frozen ``title_embs`` in ``float16``/``bfloat16`` as non-trainable variables
+    so JAX never captures multi-GB tables as MLIR constants.
     """
 
     def __init__(self, meta: dict | None, title_embs, out_dim: int, **kwargs):
@@ -87,9 +120,9 @@ class ItemMetadataEncoder(keras.layers.Layer):
             else "float16"
         )
         if self._has_meta:
-            self._cat_ids = to_replicated_tensor(meta["category_ids"], dtype="int32")
-            self._brand_ids = to_replicated_tensor(meta["brand_ids"], dtype="int32")
-            self._price_buckets = to_replicated_tensor(meta["price_buckets"], dtype="int32")
+            self._cat_ids = add_static_table(self, "cat_ids", meta["category_ids"], dtype="int32")
+            self._brand_ids = add_static_table(self, "brand_ids", meta["brand_ids"], dtype="int32")
+            self._price_buckets = add_static_table(self, "price_buckets", meta["price_buckets"], dtype="int32")
             self.cat_emb = keras.layers.Embedding(int(meta["num_categories"]), 16, name="cat_emb")
             self.brand_emb = keras.layers.Embedding(int(meta["num_brands"]), 16, name="brand_emb")
             self.price_emb = keras.layers.Embedding(int(meta["num_price_buckets"]), 8, name="price_emb")
@@ -109,10 +142,10 @@ class ItemMetadataEncoder(keras.layers.Layer):
                 )
                 * valid
             )
-            self._geo_fourier = to_replicated_tensor(fourier, dtype=table_dtype)
+            self._geo_fourier = add_static_table(self, "geo_fourier", fourier, dtype=table_dtype)
             self.geo_proj = keras.layers.Dense(out_dim, use_bias=False, name="geo_proj")
         if self._has_titles:
-            self._title_embs = to_sharded_tensor(title_embs, dtype=table_dtype, axis=1)
+            self._title_embs = add_static_table(self, "title_embs", title_embs, dtype=table_dtype)
             self.title_proj = keras.layers.Dense(out_dim, use_bias=False, name="title_proj")
 
     def call(self, item_ids):
@@ -173,7 +206,7 @@ def _causal_cummin(x):
     return out
 
 
-class RelativeSpatialDistanceBias(keras.layers.Layer):
+class RelativeSpatialDistanceBias(_TrainableOnlySerializationMixin, keras.layers.Layer):
     """Per-head log-bucketed pairwise distance attention bias ``(B, H, L, L)`` (or ``(B, L, L)``)."""
 
     def __init__(self, latitudes, longitudes, num_buckets: int = 32, num_heads: int = 1, **kwargs):
@@ -182,8 +215,8 @@ class RelativeSpatialDistanceBias(keras.layers.Layer):
         self._num_heads = num_heads
         lats = np.asarray(latitudes, dtype=np.float32)
         lons = np.asarray(longitudes, dtype=np.float32)
-        self._pts = to_replicated_tensor(_unit_sphere_xyz(lats, lons), dtype="float32")
-        self._valid = to_replicated_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
+        self._pts = add_static_table(self, "spatial_pts", _unit_sphere_xyz(lats, lons), dtype="float32")
+        self._valid = add_static_table(self, "spatial_valid", (lats != 0.0) | (lons != 0.0), dtype="bool")
 
     def build(self, input_shape):
         shape = (self._num_heads, self._num_buckets + 1) if self._num_heads > 1 else (self._num_buckets + 1,)
@@ -211,7 +244,7 @@ class RelativeSpatialDistanceBias(keras.layers.Layer):
         return keras.ops.take(self._dist_w, buckets, axis=0)
 
 
-class CandidateDistanceBias(keras.layers.Layer):
+class CandidateDistanceBias(_TrainableOnlySerializationMixin, keras.layers.Layer):
     """User-conditioned multi-modal distance logit bias (last-place + centroid + min-to-history)."""
 
     def __init__(self, latitudes, longitudes, num_buckets: int = 32, model_dim: int | None = None, **kwargs):
@@ -219,8 +252,8 @@ class CandidateDistanceBias(keras.layers.Layer):
         self._num_buckets = num_buckets
         lats = np.asarray(latitudes, dtype=np.float32)
         lons = np.asarray(longitudes, dtype=np.float32)
-        self._pts = to_replicated_tensor(_unit_sphere_xyz(lats, lons), dtype="float32")
-        self._valid = to_replicated_tensor((lats != 0.0) | (lons != 0.0), dtype="bool")
+        self._pts = add_static_table(self, "cand_pts", _unit_sphere_xyz(lats, lons), dtype="float32")
+        self._valid = add_static_table(self, "cand_valid", (lats != 0.0) | (lons != 0.0), dtype="bool")
         self._dist_w = self.add_weight(
             shape=(self._num_buckets + 1,),
             initializer="zeros",

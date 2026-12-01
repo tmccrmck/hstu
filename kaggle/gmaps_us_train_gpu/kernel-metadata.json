@@ -1,6 +1,6 @@
 {
-  "id": "trentmccormick/hstu-rec-gmaps-us-train-gpu",
-  "title": "HSTU Rec GMaps US Train GPU",
+  "id": "trentmccormick/hstu-rec-gmaps-us-train-gpu-v2",
+  "title": "HSTU Rec GMaps US Train GPU v2",
   "code_file": "run_train_gpu.py",
   "language": "python",
   "kernel_type": "script",
