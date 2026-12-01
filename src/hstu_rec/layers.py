@@ -27,22 +27,20 @@ def default_time_bucketization(tensor, bucket_size: float = 0.301):
 def add_static_table(layer: keras.layers.Layer, name: str, arr, dtype: str):
     """Register a large frozen lookup table as a non-trainable ``keras.Variable``.
 
-    Prevents JAX/XLA from capturing multi-GB lookup tables as inline MLIR constants
-    (which would duplicate them ~8x in CPU RAM during compilation and OOM).
-    Also automatically respects Keras ``ModelParallel`` ``LayoutMap`` sharding.
+    Uses ``initializer="zeros"`` + ``assign()`` so Keras allocates the sharded
+    device variable directly without capturing multi-GB arrays in MLIR/XLA or
+    JIT-compiling a Python closure (which fails on Python 3.13 / older Keras).
     """
     arr_np = np.asarray(arr, dtype=dtype if dtype != "bfloat16" else np.float32)
-
-    def _init(shape, dtype=None):
-        return keras.ops.convert_to_tensor(arr_np, dtype=dtype)
-
-    return layer.add_weight(
+    w = layer.add_weight(
         name=name,
         shape=arr_np.shape,
         dtype=dtype,
-        initializer=_init,
+        initializer="zeros",
         trainable=False,
     )
+    w.assign(keras.ops.convert_to_tensor(arr_np, dtype=dtype))
+    return w
 
 
 class _TrainableOnlySerializationMixin:
