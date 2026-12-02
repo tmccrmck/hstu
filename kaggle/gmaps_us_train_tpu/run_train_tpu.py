@@ -55,6 +55,31 @@ def main() -> None:
             "assert jax.default_backend() == 'tpu' and len(devs) >= 8, f'Expected 8 TPU cores, got {devs}'",
         ])
 
+    # Verify TensorFlow (used on CPU for tf.data GZIP TFRecord reading) imports cleanly.
+    # Kaggle's python-tpuvm image can ship a broken TF wheel overlay with stale .so files.
+    check_tf = subprocess.run(
+        [sys.executable, "-c", "import tensorflow as tf; print('TF:', tf.__version__)"],
+    )
+    if check_tf.returncode != 0:
+        print("Pre-installed TensorFlow failed to import; reinstalling tensorflow-cpu...", flush=True)
+        run(
+            [sys.executable, "-m", "pip", "uninstall", "-y", "tensorflow", "tensorflow-cpu", "tensorflow-tpu"],
+            check=False,
+        )
+        import site
+        for sp in site.getsitepackages():
+            leftover = Path(sp) / "tensorflow"
+            if leftover.exists():
+                shutil.rmtree(leftover, ignore_errors=True)
+        run([sys.executable, "-m", "pip", "install", "-q", "tensorflow-cpu"])
+        run([
+            sys.executable, "-c",
+            "import tensorflow as tf, keras, jax; "
+            "devs = jax.devices(); "
+            "print('Post-fix TF:', tf.__version__, 'Keras:', keras.__version__, 'JAX:', devs); "
+            "assert jax.default_backend() == 'tpu' and len(devs) >= 8",
+        ])
+
     if not REPO_DIR.exists():
         run(["git", "clone", REPO_URL, str(REPO_DIR)])
     run(["git", "log", "-1", "--oneline"], cwd=REPO_DIR)
