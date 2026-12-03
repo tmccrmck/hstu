@@ -77,17 +77,34 @@ class TFRecordDataFactory:
     compression_type: str = ""
 
     def make(self) -> "tf.data.Dataset":
+        import glob
         import tensorflow as tf  # lazy import
 
-        ds = tf.data.TFRecordDataset(
-            tf.data.Dataset.list_files(self.path, shuffle=self.is_training),
-            compression_type=self.compression_type or None,
-            num_parallel_reads=tf.data.AUTOTUNE,
-        )
+        files = tf.data.Dataset.list_files(self.path, shuffle=self.is_training)
+        compression = self.compression_type or None
         if self.is_training:
+            n_files = max(1, len(glob.glob(self.path)))
+            cycle_len = min(64, n_files)
             options = tf.data.Options()
             options.experimental_deterministic = False
-            ds = ds.with_options(options).shuffle(buffer_size=10_000).repeat()
+            ds = (
+                files.repeat()
+                .interleave(
+                    lambda f: tf.data.TFRecordDataset(f, compression_type=compression),
+                    cycle_length=cycle_len,
+                    block_length=1,
+                    num_parallel_calls=tf.data.AUTOTUNE,
+                    deterministic=False,
+                )
+                .with_options(options)
+                .shuffle(buffer_size=50_000)
+            )
+        else:
+            ds = tf.data.TFRecordDataset(
+                files,
+                compression_type=compression,
+                num_parallel_reads=tf.data.AUTOTUNE,
+            )
         drop_rem = self.is_training if self.drop_remainder is None else self.drop_remainder
         parse_batch = parse_tfrecord_batch_fn(
             self.max_sequence_length, is_training=self.is_training

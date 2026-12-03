@@ -14,7 +14,7 @@ model:
   num_heads: 8
   num_layers: 4
   dropout: 0.2
-  learning_rate: 0.002
+  learning_rate: 0.0015
   use_timestamps: true
   use_periodic_time: true
   use_spatial_bias: true

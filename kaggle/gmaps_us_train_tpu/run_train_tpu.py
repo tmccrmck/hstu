@@ -90,19 +90,28 @@ def main() -> None:
     data_dir = find_mounted_data_dir()
     print(f"Using pre-mounted 51-state US data: {data_dir}", flush=True)
 
-    # Train across all 8 TPU v5e cores via Keras DataParallel
+    # Persist best val_loss checkpoints directly under /kaggle/working so weights
+    # survive even if a long run is interrupted.
+    import yaml
+    cfg = yaml.safe_load((REPO_DIR / CONFIG_PATH).read_text())
+    ckpt_dir = OUT_DIR / "runs" / "gmaps_us"
+    cfg["training"]["model_dir"] = str(ckpt_dir)
+    tpu_cfg = Path("/tmp/gmaps_us_tpu.yaml")
+    tpu_cfg.write_text(yaml.safe_dump(cfg))
+
+    # Train across all 8 TPU v5e cores via Keras ModelParallel
     run(
-        [sys.executable, "-c", f"from hstu_rec.train import main; main('{CONFIG_PATH}', '{data_dir}')"],
+        [sys.executable, "-c", f"from hstu_rec.train import main; main('{tpu_cfg}', '{data_dir}')"],
         cwd=REPO_DIR,
         env=env,
     )
 
-    # Full-catalogue evaluation over 50,000 US test users (~2.5M POIs)
-    weights_path = REPO_DIR / "runs" / "gmaps_us" / "model.weights.h5"
+    # Full-catalogue evaluation over 50,000 US test users (~2.88M POIs)
+    weights_path = ckpt_dir / "model.weights.h5"
     run(
         [
             sys.executable, "-c",
-            f"from hstu_rec.evaluate import main; main('{CONFIG_PATH}', '{data_dir}', '{weights_path}', max_eval_users=50000)",
+            f"from hstu_rec.evaluate import main; main('{tpu_cfg}', '{data_dir}', '{weights_path}', max_eval_users=50000)",
         ],
         cwd=REPO_DIR,
         env=env,
@@ -117,7 +126,7 @@ def main() -> None:
             "sample = tdf[tdf['title'].str.contains('Coffee|Pizza|Mexican', case=False, na=False)].head(3); "
             "print('Input history:'); "
             "[print('  -', r.title) for r in sample.itertuples()]; "
-            f"main('{CONFIG_PATH}', '{data_dir}', '{weights_path}', ','.join(sample['parent_asin']), top_k=10)",
+            f"main('{tpu_cfg}', '{data_dir}', '{weights_path}', ','.join(sample['parent_asin']), top_k=10)",
         ],
         cwd=REPO_DIR,
         check=False,

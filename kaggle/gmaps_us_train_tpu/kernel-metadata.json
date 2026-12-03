@@ -1,6 +1,6 @@
 {
-  "id": "trentmccormick/hstu-rec-gmaps-us-train-tpu-v3",
-  "title": "HSTU Rec GMaps US Train TPU v3",
+  "id": "trentmccormick/hstu-rec-gmaps-us-train-tpu-v4",
+  "title": "HSTU Rec GMaps US Train TPU v4",
   "code_file": "run_train_tpu.ipynb",
   "language": "python",
   "kernel_type": "notebook",
