@@ -10,12 +10,18 @@ def evaluate(model, test_ds, steps: int | None = None) -> dict[str, float]:
     Uses ``model.evaluate()`` so the forward pass and metric updates are
     JIT-compiled on the JAX backend instead of running eager per-batch.
     """
-    if hasattr(model, "cache_eval_table"):
+    import keras
+
+    use_cache = (
+        hasattr(model, "cache_eval_table")
+        and keras.distribution.distribution() is None
+    )
+    if use_cache:
         model.cache_eval_table()
     try:
         metrics = model.evaluate(test_ds, steps=steps, return_dict=True, verbose=0)
     finally:
-        if hasattr(model, "clear_eval_table"):
+        if use_cache and hasattr(model, "clear_eval_table"):
             model.clear_eval_table()
     n_users = int(round(float(model._hr_metric._count)))
 
@@ -59,11 +65,12 @@ def main(
     import keras
     import numpy as np
     from hstu_rec.dataset import load_config, make_data_factory
-    from hstu_rec.train import build_model
+    from hstu_rec.train import build_model, setup_distribution
 
     config = load_config(config_path)
     if config.training.mixed_precision:
         keras.mixed_precision.set_global_policy(config.training.mixed_precision)
+    num_devices = setup_distribution(config)
 
     vocab_size_path = Path(data_dir) / "vocab_size.txt"
     if not vocab_size_path.exists():
@@ -101,15 +108,18 @@ def main(
     )
 
     # Build weights by running a single dummy forward pass, then load checkpoint.
-    dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}
+    dummy_bs = num_devices
+    dummy = {"input_ids": np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)}
     if config.model.use_timestamps or config.model.use_periodic_time:
-        dummy["timestamps"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
+        dummy["timestamps"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
     if config.model.use_ratings:
-        dummy["ratings"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
+        dummy["ratings"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
     model(dummy, training=False)
     model.load_weights(model_path)
 
     test_factory = make_data_factory(config, data_dir, "test")
+    if num_devices > 1:
+        test_factory.drop_remainder = True
     steps = (
         max(1, max_eval_users // test_factory.batch_size)
         if max_eval_users is not None

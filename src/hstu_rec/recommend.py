@@ -107,7 +107,7 @@ def main(
     title_embeddings = None
     if config.model.use_title_embeddings:
         from hstu_rec.preprocess.metadata import load_title_embeddings
-        title_embeddings = load_title_embeddings(data_dir)
+        title_embeddings = load_title_embeddings(data_dir, as_float16=True)
 
     model = build_model(
         vocab_size=vocab_size,
