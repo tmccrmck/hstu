@@ -4,18 +4,92 @@ import argparse
 from pathlib import Path
 
 
+def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
+    """Build L2-normalized full item table once in compute_dtype (fp16/bf16/fp32) using chunks."""
+    import jax.numpy as jnp
+    import keras
+
+    emb = model.embedding_table.value
+    n = int(emb.shape[0])
+    policy_dtype = keras.mixed_precision.global_policy().compute_dtype
+    out_dtype = (
+        jnp.bfloat16
+        if policy_dtype == "bfloat16"
+        else (jnp.float16 if policy_dtype == "float16" else jnp.float32)
+    )
+    chunks = []
+    for s in range(0, n, chunk_size):
+        e = min(s + chunk_size, n)
+        part = jnp.asarray(emb[s:e], dtype=jnp.float32)
+        if model.meta_encoder is not None:
+            part = part + jnp.asarray(model.meta_encoder._chunk_table(s, e), dtype=jnp.float32)
+        norm = jnp.linalg.norm(part, axis=-1, keepdims=True)
+        chunks.append((part / jnp.maximum(norm, 1e-8)).astype(out_dtype))
+    return jnp.concatenate(chunks, axis=0)
+
+
+def _evaluate_with_precomputed_table(
+    model, test_ds, steps: int | None = None, k: int = 10, chunk_size: int = 262_144
+) -> dict[str, float]:
+    """Low-VRAM single-device JAX eval (works on GPU, TPU, and CPU) passing norm_table as an arg."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    norm_table = _precompute_norm_table_chunked(model, chunk_size=chunk_size)
+    discounts = 1.0 / jnp.log2(jnp.arange(2, k + 2, dtype=jnp.float32))
+
+    @jax.jit
+    def eval_step(inputs, targets, table):
+        logits = model.score_with_table(inputs, table)
+        _, top_idx = jax.lax.top_k(logits, k)
+        hits = (top_idx == targets[:, None]).astype(jnp.float32)
+        hr_sum = jnp.sum(jnp.max(hits, axis=-1))
+        ndcg_sum = jnp.sum(jnp.sum(hits * discounts[None, :], axis=-1))
+        return hr_sum, ndcg_sum, targets.shape[0]
+
+    total_hr = 0.0
+    total_ndcg = 0.0
+    total_users = 0
+    for step_idx, (batch_x, batch_y) in enumerate(test_ds):
+        if steps is not None and step_idx >= steps:
+            break
+        x_np = {key: np.asarray(val) for key, val in batch_x.items()}
+        y_np = np.asarray(batch_y, dtype=np.int32)
+        hr_s, ndcg_s, cnt = eval_step(x_np, y_np, norm_table)
+        total_hr += float(hr_s)
+        total_ndcg += float(ndcg_s)
+        total_users += int(cnt)
+
+    denom = max(total_users, 1)
+    return {
+        "hr@10": total_hr / denom,
+        "ndcg@10": total_ndcg / denom,
+        "n_users": total_users,
+    }
+
+
 def evaluate(model, test_ds, steps: int | None = None) -> dict[str, float]:
     """Compute HR@10 and NDCG@10 over an entire test dataset (or ``steps`` batches).
 
-    Uses ``model.evaluate()`` so the forward pass and metric updates are
-    JIT-compiled on the JAX backend instead of running eager per-batch.
+    Uses ``model.evaluate()`` on small vocabularies and multi-device ModelParallel
+    (e.g. 8x TPU), and switches to a low-VRAM chunked-table JAX path on single-device
+    large vocabularies (GPU or TPU) so ``full_embedding_table()`` is computed once.
     """
     import keras
+
+    vocab_size = getattr(model, "_vocab_size_with_pad", 0)
+    if (
+        keras.backend.backend() == "jax"
+        and keras.distribution.distribution() is None
+        and vocab_size > 500_000
+    ):
+        return _evaluate_with_precomputed_table(model, test_ds, steps=steps)
 
     use_cache = (
         hasattr(model, "cache_eval_table")
         and keras.distribution.distribution() is None
-        and getattr(model, "_vocab_size_with_pad", 0) <= 500_000
+        and vocab_size <= 500_000
     )
     if use_cache:
         model.cache_eval_table()

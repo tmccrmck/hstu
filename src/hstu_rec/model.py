@@ -182,7 +182,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             table = table + self.meta_encoder.full_table()
         return table
 
-    def call(self, inputs, training=False):
+    def encode_sequence(self, inputs, training=False):
         input_ids = inputs["input_ids"]
         padding_mask = keras.ops.cast(input_ids, "bool")
 
@@ -208,33 +208,46 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 periodic if action_embeddings is None else action_embeddings + periodic
             )
 
-        seq_out = self.hstu(
+        return self.hstu(
             input_ids,
             padding_mask=padding_mask,
             attention_bias=attention_bias,
             action_embeddings=action_embeddings,
             training=training,
         )
-        if training:
-            return l2_normalize(seq_out)
 
-        user_emb = l2_normalize(self.last_token(seq_out, input_ids))
+    def encode_user(self, inputs, training=False):
+        seq_out = self.encode_sequence(inputs, training=training)
+        return l2_normalize(self.last_token(seq_out, inputs["input_ids"]))
+
+    def score_with_table(self, inputs, norm_table, user_emb=None):
+        if user_emb is None:
+            user_emb = self.encode_user(inputs, training=False)
+        u = keras.ops.cast(user_emb, norm_table.dtype)
+        logits = (
+            keras.ops.cast(keras.ops.matmul(u, keras.ops.transpose(norm_table)), "float32")
+            / self.temperature
+            + keras.ops.expand_dims(self.item_bias, axis=0)
+        )
+        if self.cand_dist_bias is not None:
+            logits = logits + keras.ops.cast(
+                self.cand_dist_bias(inputs["input_ids"], user_emb=user_emb), "float32"
+            )
+        batch_size = keras.ops.shape(logits)[0]
+        pad_col = keras.ops.full((batch_size, 1), -1e9, dtype="float32")
+        return keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
+
+    def call(self, inputs, training=False):
+        if training:
+            return l2_normalize(self.encode_sequence(inputs, training=True))
+
+        user_emb = self.encode_user(inputs, training=False)
         norm_table = (
             self._cached_norm_table
             if self._cached_norm_table is not None
             else l2_normalize(self.full_embedding_table())
         )
-        logits = (
-            keras.ops.matmul(user_emb, keras.ops.transpose(norm_table)) / self.temperature
-            + keras.ops.expand_dims(self.item_bias, axis=0)
-        )
-        if self.cand_dist_bias is not None:
-            logits = logits + keras.ops.cast(
-                self.cand_dist_bias(input_ids, user_emb=user_emb), "float32"
-            )
-        batch_size = keras.ops.shape(logits)[0]
-        pad_col = keras.ops.full((batch_size, 1), -1e9, dtype="float32")
-        return keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
+        return self.score_with_table(inputs, norm_table, user_emb=user_emb)
 
     def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
         if training:

@@ -75,12 +75,15 @@ def main(
         items = args.items
         top_k = args.top_k
 
+    import keras
     import numpy as np
     import pandas as pd
     from hstu_rec.dataset import load_config
     from hstu_rec.train import build_model
 
     config = load_config(config_path)
+    if config.training.mixed_precision:
+        keras.mixed_precision.set_global_policy(config.training.mixed_precision)
     data = Path(data_dir)
     vocab_size = int((data / "vocab_size.txt").read_text().strip())
 
