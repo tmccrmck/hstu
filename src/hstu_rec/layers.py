@@ -161,20 +161,31 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             out = t if out is None else out + t
         return out
 
-    def full_table(self):
+    def _chunk_table(self, start: int, end: int):
         out = None
         if self._has_meta:
-            c = self.cat_emb(self._cat_ids)
-            b = self.brand_emb(self._brand_ids)
-            p = self.price_emb(self._price_buckets)
+            c = self.cat_emb(self._cat_ids[start:end])
+            b = self.brand_emb(self._brand_ids[start:end])
+            p = self.price_emb(self._price_buckets[start:end])
             out = self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1))
         if self._has_geo:
-            g = self.geo_proj(keras.ops.cast(self._geo_fourier, self.compute_dtype))
+            g = self.geo_proj(keras.ops.cast(self._geo_fourier[start:end], self.compute_dtype))
             out = g if out is None else out + g
         if self._has_titles:
-            t = self.title_proj(keras.ops.cast(self._title_embs, self.compute_dtype))
+            t = self.title_proj(keras.ops.cast(self._title_embs[start:end], self.compute_dtype))
             out = t if out is None else out + t
         return out
+
+    def full_table(self, chunk_size: int = 262_144):
+        n = (
+            self._cat_ids.shape[0]
+            if self._has_meta
+            else (self._geo_fourier.shape[0] if self._has_geo else self._title_embs.shape[0])
+        )
+        if n <= chunk_size:
+            return self._chunk_table(0, n)
+        chunks = [self._chunk_table(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
+        return keras.ops.concatenate(chunks, axis=0)
 
 
 def _unit_sphere_xyz(latitudes, longitudes) -> np.ndarray:
