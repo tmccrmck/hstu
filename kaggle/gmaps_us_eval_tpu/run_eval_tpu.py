@@ -84,7 +84,10 @@ def main() -> None:
         if not weights_url:
             raise
         weights_path = Path("/tmp/model.weights.h5")
-        run(["curl", "-fSL", "-o", str(weights_path), weights_url])
+        run([
+            "curl", "--http1.1", "--retry", "5", "--retry-delay", "2", "--retry-all-errors",
+            "-C", "-", "-fSL", "-o", str(weights_path), weights_url,
+        ])
     print(f"Data dir    : {data_dir}", flush=True)
     print(f"Weights path: {weights_path} ({weights_path.stat().st_size / 1e9:.2f} GB)", flush=True)
 
