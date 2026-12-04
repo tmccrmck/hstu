@@ -40,6 +40,7 @@ class ModelConfig:
     semantic_id_levels: int = 3
     semantic_id_codebook_size: int = 256
     semantic_id_aux_weight: float = 0.0
+    use_gated_fusion: bool = False
 
 
 @dataclasses.dataclass

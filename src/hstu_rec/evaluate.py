@@ -22,7 +22,7 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
         e = min(s + chunk_size, n)
         part = jnp.asarray(emb[s:e], dtype=jnp.float32)
         if model.meta_encoder is not None:
-            part = part + jnp.asarray(model.meta_encoder._chunk_table(s, e), dtype=jnp.float32)
+            part = jnp.asarray(model.meta_encoder.fused_chunk(s, e, part), dtype=jnp.float32)
         norm = jnp.linalg.norm(part, axis=-1, keepdims=True)
         chunks.append((part / jnp.maximum(norm, 1e-8)).astype(out_dtype))
     return jnp.concatenate(chunks, axis=0)
@@ -200,6 +200,7 @@ def main(
         semantic_ids=semantic_ids,
         semantic_codebook_size=config.model.semantic_id_codebook_size,
         semantic_id_aux_weight=config.model.semantic_id_aux_weight,
+        use_gated_fusion=config.model.use_gated_fusion,
     )
 
     # Build weights by running a single dummy forward pass, then load checkpoint.

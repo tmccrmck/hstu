@@ -112,9 +112,11 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
         out_dim: int,
         semantic_ids=None,
         semantic_codebook_size: int = 256,
+        gated: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self._gated = bool(gated)
         self._has_meta = meta is not None
         self._has_titles = title_embs is not None
         self._has_geo = (
@@ -166,46 +168,98 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
                 for i in range(self._num_sem_levels)
             ]
             self.sem_proj = keras.layers.Dense(out_dim, use_bias=False, name="sem_proj")
+        if self._gated:
+            n_comps = 1 + int(self._has_meta) + int(self._has_geo) + int(self._has_titles) + int(self._has_sem)
+            self.fusion_gate = keras.layers.Dense(
+                n_comps,
+                kernel_initializer="zeros",
+                bias_initializer="zeros",
+                name="fusion_gate",
+            )
 
-    def call(self, item_ids):
-        out = None
+    def _parts(self, item_ids) -> list:
+        parts = []
         if self._has_meta:
             c = self.cat_emb(keras.ops.take(self._cat_ids, item_ids, axis=0))
             b = self.brand_emb(keras.ops.take(self._brand_ids, item_ids, axis=0))
             p = self.price_emb(keras.ops.take(self._price_buckets, item_ids, axis=0))
-            out = self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1))
+            parts.append(self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1)))
         if self._has_geo:
-            g = self.geo_proj(keras.ops.cast(keras.ops.take(self._geo_fourier, item_ids, axis=0), self.compute_dtype))
-            out = g if out is None else out + g
+            parts.append(self.geo_proj(keras.ops.cast(keras.ops.take(self._geo_fourier, item_ids, axis=0), self.compute_dtype)))
         if self._has_titles:
-            t = self.title_proj(keras.ops.cast(keras.ops.take(self._title_embs, item_ids, axis=0), self.compute_dtype))
-            out = t if out is None else out + t
+            parts.append(self.title_proj(keras.ops.cast(keras.ops.take(self._title_embs, item_ids, axis=0), self.compute_dtype)))
         if self._has_sem:
             codes = keras.ops.take(self._sem_ids, item_ids, axis=0)  # (..., L)
             s_parts = [emb(codes[..., i]) for i, emb in enumerate(self.sem_embs)]
-            s = self.sem_proj(keras.ops.concatenate(s_parts, axis=-1))
-            out = s if out is None else out + s
-        return out
+            parts.append(self.sem_proj(keras.ops.concatenate(s_parts, axis=-1)))
+        return parts
 
-    def _chunk_table(self, start: int, end: int):
-        out = None
+    def _chunk_parts(self, start: int, end: int) -> list:
+        parts = []
         if self._has_meta:
             c = self.cat_emb(self._cat_ids[start:end])
             b = self.brand_emb(self._brand_ids[start:end])
             p = self.price_emb(self._price_buckets[start:end])
-            out = self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1))
+            parts.append(self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1)))
         if self._has_geo:
-            g = self.geo_proj(keras.ops.cast(self._geo_fourier[start:end], self.compute_dtype))
-            out = g if out is None else out + g
+            parts.append(self.geo_proj(keras.ops.cast(self._geo_fourier[start:end], self.compute_dtype)))
         if self._has_titles:
-            t = self.title_proj(keras.ops.cast(self._title_embs[start:end], self.compute_dtype))
-            out = t if out is None else out + t
+            parts.append(self.title_proj(keras.ops.cast(self._title_embs[start:end], self.compute_dtype)))
         if self._has_sem:
             codes = self._sem_ids[start:end]
             s_parts = [emb(codes[:, i]) for i, emb in enumerate(self.sem_embs)]
-            s = self.sem_proj(keras.ops.concatenate(s_parts, axis=-1))
-            out = s if out is None else out + s
+            parts.append(self.sem_proj(keras.ops.concatenate(s_parts, axis=-1)))
+        return parts
+
+    def _fuse(self, base, parts):
+        """Combine the ID embedding ``base`` with side-information ``parts``.
+
+        Ungated: plain sum. Gated: per-item weights ``2 * sigmoid(W [base; parts] + b)``
+        with zero-initialized ``W, b`` so training starts exactly at the plain sum.
+        """
+        parts = [keras.ops.cast(p, base.dtype) for p in parts]
+        if not self._gated:
+            out = base
+            for p in parts:
+                out = out + p
+            return out
+        comps = [base] + parts
+        gates = 2.0 * keras.ops.sigmoid(self.fusion_gate(keras.ops.concatenate(comps, axis=-1)))
+        gates = keras.ops.cast(gates, base.dtype)
+        out = None
+        for k, comp in enumerate(comps):
+            term = gates[..., k : k + 1] * comp
+            out = term if out is None else out + term
         return out
+
+    def call(self, item_ids):
+        """Sum of side-information embeddings (ungated; kept for backward compatibility)."""
+        out = None
+        for p in self._parts(item_ids):
+            out = p if out is None else out + p
+        return out
+
+    def fused(self, item_ids, base):
+        return self._fuse(base, self._parts(item_ids))
+
+    def fused_chunk(self, start: int, end: int, base_chunk):
+        return self._fuse(base_chunk, self._chunk_parts(start, end))
+
+    def _chunk_table(self, start: int, end: int):
+        out = None
+        for p in self._chunk_parts(start, end):
+            out = p if out is None else out + p
+        return out
+
+    def full_fused_table(self, base_table, chunk_size: int = 262_144):
+        n = int(base_table.shape[0])
+        if n <= chunk_size:
+            return self.fused_chunk(0, n, base_table)
+        chunks = [
+            self.fused_chunk(s, min(s + chunk_size, n), base_table[s : min(s + chunk_size, n)])
+            for s in range(0, n, chunk_size)
+        ]
+        return keras.ops.concatenate(chunks, axis=0)
 
     def full_table(self, chunk_size: int = 262_144):
         if self._has_meta:
@@ -859,7 +913,7 @@ class TimestampHSTU(keras.layers.Layer):
     ):
         embeddings = self.item_embedding(inputs)
         if self._meta_encoder is not None:
-            embeddings = embeddings + self._meta_encoder(inputs)
+            embeddings = self._meta_encoder.fused(inputs, embeddings)
         if action_embeddings is not None:
             embeddings = embeddings + action_embeddings
         if self._scale_by_sqrt_dim:

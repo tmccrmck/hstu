@@ -136,6 +136,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         semantic_ids=semantic_ids,
         semantic_codebook_size=config.model.semantic_id_codebook_size,
         semantic_id_aux_weight=config.model.semantic_id_aux_weight,
+        use_gated_fusion=config.model.use_gated_fusion,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()

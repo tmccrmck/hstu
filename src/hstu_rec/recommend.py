@@ -144,6 +144,7 @@ def main(
         semantic_ids=semantic_ids,
         semantic_codebook_size=config.model.semantic_id_codebook_size,
         semantic_id_aux_weight=config.model.semantic_id_aux_weight,
+        use_gated_fusion=config.model.use_gated_fusion,
     )
 
     dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}

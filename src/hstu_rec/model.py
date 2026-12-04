@@ -45,6 +45,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         semantic_ids=None,
         semantic_codebook_size: int = 256,
         semantic_id_aux_weight: float = 0.0,
+        use_gated_fusion: bool = False,
         **kwargs,
     ):
         super().__init__(name="hstu_rec", **kwargs)
@@ -78,6 +79,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 model_dim,
                 semantic_ids=semantic_ids,
                 semantic_codebook_size=semantic_codebook_size,
+                gated=use_gated_fusion,
                 name="item_metadata",
             )
             if (
@@ -198,13 +200,13 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
     def embed_items(self, item_ids):
         emb = keras.ops.take(self.embedding_table, item_ids, axis=0)
         if self.meta_encoder is not None:
-            emb = emb + self.meta_encoder(item_ids)
+            emb = self.meta_encoder.fused(item_ids, emb)
         return emb
 
     def full_embedding_table(self):
         table = self.embedding_table
         if self.meta_encoder is not None:
-            table = table + self.meta_encoder.full_table()
+            table = self.meta_encoder.full_fused_table(table)
         return table
 
     def encode_sequence(self, inputs, training=False):
@@ -353,6 +355,7 @@ def build_model(
     semantic_ids=None,
     semantic_codebook_size: int = 256,
     semantic_id_aux_weight: float = 0.0,
+    use_gated_fusion: bool = False,
 ) -> HSTURecommender:
     """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
     if train_steps is not None and train_steps > 0:
@@ -390,6 +393,7 @@ def build_model(
         semantic_ids=semantic_ids,
         semantic_codebook_size=semantic_codebook_size,
         semantic_id_aux_weight=semantic_id_aux_weight,
+        use_gated_fusion=use_gated_fusion,
     )
     model.compile(
         optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2),

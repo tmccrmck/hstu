@@ -20,10 +20,11 @@ model:
   use_item_metadata: true
   use_ratings: true
   use_title_embeddings: true
-  use_semantic_ids: true
+  use_semantic_ids: false   # v10 (aux_weight=0.1, ungated) regressed: 0.0571 vs 0.0618
   semantic_id_levels: 3
   semantic_id_codebook_size: 256
-  semantic_id_aux_weight: 0.1
+  semantic_id_aux_weight: 0.0
+  use_gated_fusion: false
 
 training:
   batch_size: 256
