@@ -105,13 +105,22 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
     so JAX never captures multi-GB tables as MLIR constants.
     """
 
-    def __init__(self, meta: dict | None, title_embs, out_dim: int, **kwargs):
+    def __init__(
+        self,
+        meta: dict | None,
+        title_embs,
+        out_dim: int,
+        semantic_ids=None,
+        semantic_codebook_size: int = 256,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self._has_meta = meta is not None
         self._has_titles = title_embs is not None
         self._has_geo = (
             meta is not None and "latitudes" in meta and "longitudes" in meta
         )
+        self._has_sem = semantic_ids is not None
         table_dtype = (
             "bfloat16"
             if keras.mixed_precision.global_policy().compute_dtype == "bfloat16"
@@ -145,6 +154,18 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
         if self._has_titles:
             self._title_embs = add_static_table(self, "title_embs", title_embs, dtype=table_dtype)
             self.title_proj = keras.layers.Dense(out_dim, use_bias=False, name="title_proj")
+        if self._has_sem:
+            sem_arr = np.asarray(semantic_ids, dtype=np.int32)
+            self._num_sem_levels = int(sem_arr.shape[1])
+            self._sem_ids = add_static_table(self, "sem_ids", sem_arr, dtype="int32")
+            sem_dim = min(64, max(16, out_dim // 2))
+            self.sem_embs = [
+                keras.layers.Embedding(
+                    int(semantic_codebook_size) + 1, sem_dim, name=f"sem_emb_{i}"
+                )
+                for i in range(self._num_sem_levels)
+            ]
+            self.sem_proj = keras.layers.Dense(out_dim, use_bias=False, name="sem_proj")
 
     def call(self, item_ids):
         out = None
@@ -159,6 +180,11 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
         if self._has_titles:
             t = self.title_proj(keras.ops.cast(keras.ops.take(self._title_embs, item_ids, axis=0), self.compute_dtype))
             out = t if out is None else out + t
+        if self._has_sem:
+            codes = keras.ops.take(self._sem_ids, item_ids, axis=0)  # (..., L)
+            s_parts = [emb(codes[..., i]) for i, emb in enumerate(self.sem_embs)]
+            s = self.sem_proj(keras.ops.concatenate(s_parts, axis=-1))
+            out = s if out is None else out + s
         return out
 
     def _chunk_table(self, start: int, end: int):
@@ -174,14 +200,22 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
         if self._has_titles:
             t = self.title_proj(keras.ops.cast(self._title_embs[start:end], self.compute_dtype))
             out = t if out is None else out + t
+        if self._has_sem:
+            codes = self._sem_ids[start:end]
+            s_parts = [emb(codes[:, i]) for i, emb in enumerate(self.sem_embs)]
+            s = self.sem_proj(keras.ops.concatenate(s_parts, axis=-1))
+            out = s if out is None else out + s
         return out
 
     def full_table(self, chunk_size: int = 262_144):
-        n = (
-            self._cat_ids.shape[0]
-            if self._has_meta
-            else (self._geo_fourier.shape[0] if self._has_geo else self._title_embs.shape[0])
-        )
+        if self._has_meta:
+            n = self._cat_ids.shape[0]
+        elif self._has_geo:
+            n = self._geo_fourier.shape[0]
+        elif self._has_titles:
+            n = self._title_embs.shape[0]
+        else:
+            n = self._sem_ids.shape[0]
         if n <= chunk_size:
             return self._chunk_table(0, n)
         chunks = [self._chunk_table(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]

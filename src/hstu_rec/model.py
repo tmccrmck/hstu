@@ -42,6 +42,9 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         use_periodic_time: bool = False,
         use_candidate_distance_bias: bool = False,
         num_geo_negatives: int = 0,
+        semantic_ids=None,
+        semantic_codebook_size: int = 256,
+        semantic_id_aux_weight: float = 0.0,
         **kwargs,
     ):
         super().__init__(name="hstu_rec", **kwargs)
@@ -51,6 +54,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         self._num_sampled = num_sampled
         self._use_in_batch_negatives = use_in_batch_negatives
         self._num_geo_negatives = num_geo_negatives
+        self._semantic_id_aux_weight = float(semantic_id_aux_weight)
 
         self._probs_tensor = (
             add_static_table(self, "item_probs", item_probs, dtype="float32")
@@ -68,10 +72,31 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         )
 
         self.meta_encoder = (
-            ItemMetadataEncoder(item_metadata, title_embeddings, model_dim, name="item_metadata")
-            if (item_metadata is not None or title_embeddings is not None)
+            ItemMetadataEncoder(
+                item_metadata,
+                title_embeddings,
+                model_dim,
+                semantic_ids=semantic_ids,
+                semantic_codebook_size=semantic_codebook_size,
+                name="item_metadata",
+            )
+            if (
+                item_metadata is not None
+                or title_embeddings is not None
+                or semantic_ids is not None
+            )
             else None
         )
+        self.sem_heads = None
+        if semantic_ids is not None and self._semantic_id_aux_weight > 0.0:
+            n_levels = self.meta_encoder._num_sem_levels
+            self.sem_heads = []
+            for i in range(n_levels):
+                head = keras.layers.Dense(
+                    int(semantic_codebook_size) + 1, name=f"sem_head_{i}"
+                )
+                head.build((None, None, model_dim))
+                self.sem_heads.append(head)
         self.rating_embedding = (
             keras.layers.Embedding(6, model_dim, name="rating_embedding")
             if use_ratings
@@ -268,6 +293,24 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 num_geo_negatives=self._num_geo_negatives,
                 item_bias=self.item_bias,
             )
+            if self.sem_heads is not None and self.meta_encoder is not None:
+                # Auxiliary next-code cross-entropy over target POI's (c_1, ..., c_L)
+                target_codes = keras.ops.take(
+                    self.meta_encoder._sem_ids, keras.ops.cast(y, "int32"), axis=0
+                )  # (B, L_seq, num_levels)
+                valid_mask = keras.ops.cast(keras.ops.not_equal(y, 0), "float32")
+                denom = keras.ops.maximum(keras.ops.sum(valid_mask), 1.0)
+                aux_loss = 0.0
+                for lvl, head in enumerate(self.sem_heads):
+                    c_logits = keras.ops.cast(head(y_pred), "float32")
+                    c_targets = target_codes[..., lvl]
+                    ce = keras.losses.sparse_categorical_crossentropy(
+                        c_targets, c_logits, from_logits=True
+                    )
+                    aux_loss = aux_loss + keras.ops.sum(ce * valid_mask) / denom
+                loss = loss + (
+                    self._semantic_id_aux_weight / float(len(self.sem_heads))
+                ) * aux_loss
         else:
             loss = keras.ops.mean(
                 keras.losses.sparse_categorical_crossentropy(y, y_pred, from_logits=True)
@@ -307,6 +350,9 @@ def build_model(
     use_candidate_distance_bias: bool = False,
     num_geo_negatives: int = 0,
     steps_per_execution: int = 1,
+    semantic_ids=None,
+    semantic_codebook_size: int = 256,
+    semantic_id_aux_weight: float = 0.0,
 ) -> HSTURecommender:
     """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
     if train_steps is not None and train_steps > 0:
@@ -341,6 +387,9 @@ def build_model(
         use_periodic_time=use_periodic_time,
         use_candidate_distance_bias=use_candidate_distance_bias,
         num_geo_negatives=num_geo_negatives,
+        semantic_ids=semantic_ids,
+        semantic_codebook_size=semantic_codebook_size,
+        semantic_id_aux_weight=semantic_id_aux_weight,
     )
     model.compile(
         optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2),

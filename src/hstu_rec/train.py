@@ -99,6 +99,19 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         from hstu_rec.preprocess.metadata import load_title_embeddings
         title_embeddings = load_title_embeddings(data_dir, as_float16=True)
 
+    semantic_ids = None
+    if config.model.use_semantic_ids:
+        from hstu_rec.preprocess.semantic_ids import load_or_build_semantic_ids, write_semantic_ids
+        semantic_ids = load_or_build_semantic_ids(
+            data_dir=data_dir,
+            item_metadata=item_metadata,
+            title_embeddings=title_embeddings,
+            num_levels=config.model.semantic_id_levels,
+            codebook_size=config.model.semantic_id_codebook_size,
+        )
+        os.makedirs(config.training.model_dir, exist_ok=True)
+        write_semantic_ids(config.training.model_dir, semantic_ids)
+
     model = build_model(
         vocab_size=vocab_size,
         max_sequence_length=config.model.max_sequence_length,
@@ -120,6 +133,9 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         use_candidate_distance_bias=config.model.use_candidate_distance_bias,
         num_geo_negatives=config.training.num_geo_negatives,
         steps_per_execution=config.training.steps_per_execution,
+        semantic_ids=semantic_ids,
+        semantic_codebook_size=config.model.semantic_id_codebook_size,
+        semantic_id_aux_weight=config.model.semantic_id_aux_weight,
     )
 
     train_ds = make_data_factory(config, data_dir, "train").make()

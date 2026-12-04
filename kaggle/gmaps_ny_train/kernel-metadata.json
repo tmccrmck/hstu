@@ -1,6 +1,6 @@
 {
-  "id": "trentmccormick/hstu-rec-gmaps-ny-train-v9b",
-  "title": "HSTU Rec GMaps NY Train v9b",
+  "id": "trentmccormick/hstu-rec-gmaps-ny-train-v10",
+  "title": "HSTU Rec GMaps NY Train v10",
   "code_file": "run_train.py",
   "language": "python",
   "kernel_type": "script",

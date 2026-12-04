@@ -36,6 +36,10 @@ class ModelConfig:
     use_spatial_bias: bool = False
     use_periodic_time: bool = False
     use_candidate_distance_bias: bool = False
+    use_semantic_ids: bool = False
+    semantic_id_levels: int = 3
+    semantic_id_codebook_size: int = 256
+    semantic_id_aux_weight: float = 0.0
 
 
 @dataclasses.dataclass
