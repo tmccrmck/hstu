@@ -15,6 +15,7 @@ def evaluate(model, test_ds, steps: int | None = None) -> dict[str, float]:
     use_cache = (
         hasattr(model, "cache_eval_table")
         and keras.distribution.distribution() is None
+        and getattr(model, "_vocab_size_with_pad", 0) <= 500_000
     )
     if use_cache:
         model.cache_eval_table()
