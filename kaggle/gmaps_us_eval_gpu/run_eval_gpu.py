@@ -31,6 +31,62 @@ def run(cmd: list[str], cwd: Path | None = None, check: bool = True, env: dict |
     return proc.returncode
 
 
+def download_ranged(url: str, dest: Path, chunk_size: int = 64 * 1024 * 1024, workers: int = 8) -> None:
+    """Download a large file via parallel HTTP Range requests with per-chunk retries."""
+    from concurrent.futures import ThreadPoolExecutor
+    import urllib.request
+
+    t0 = time.perf_counter()
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        cr = resp.headers.get("Content-Range", "")
+        total = int(cr.split("/")[-1])
+    print(f"Downloading {total / 1e9:.2f} GB to {dest} via {workers} parallel Range streams...", flush=True)
+
+    # Pre-allocate destination file so threads can pwrite disjoint byte ranges
+    with open(dest, "wb") as f:
+        f.truncate(total)
+    fd = os.open(str(dest), os.O_WRONLY)
+
+    ranges = [(s, min(s + chunk_size - 1, total - 1)) for s in range(0, total, chunk_size)]
+
+    def fetch_chunk(span: tuple[int, int]) -> int:
+        start, end = span
+        expected = end - start + 1
+        for attempt in range(1, 6):
+            try:
+                r = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+                with urllib.request.urlopen(r, timeout=120) as resp:
+                    buf = bytearray()
+                    while True:
+                        part = resp.read(1024 * 1024)
+                        if not part:
+                            break
+                        buf.extend(part)
+                if len(buf) != expected:
+                    raise IOError(f"Short read {len(buf)} != {expected} for {start}-{end}")
+                os.pwrite(fd, buf, start)
+                return expected
+            except Exception as exc:
+                if attempt == 5:
+                    raise
+                print(f"  chunk {start}-{end} attempt {attempt} failed ({exc}); retrying...", flush=True)
+                time.sleep(2 * attempt)
+        return 0
+
+    try:
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for nbytes in pool.map(fetch_chunk, ranges):
+                done += nbytes
+                if done == total or done % (1024 * 1024 * 1024) < chunk_size:
+                    dt = time.perf_counter() - t0
+                    print(f"  {done / 1e9:.2f} / {total / 1e9:.2f} GB ({done / 1e6 / max(dt, 1e-3):.1f} MB/s)", flush=True)
+    finally:
+        os.close(fd)
+    print(f"Download complete in {time.perf_counter() - t0:.1f}s", flush=True)
+
+
 def find_input(filename: str) -> Path:
     matches = list(Path("/kaggle/input").rglob(filename))
     if not matches:
@@ -63,10 +119,7 @@ def main() -> None:
         if not weights_url:
             raise
         weights_path = Path("/tmp/model.weights.h5")
-        run([
-            "curl", "--http1.1", "--retry", "5", "--retry-delay", "2", "--retry-all-errors",
-            "-C", "-", "-fSL", "-o", str(weights_path), weights_url,
-        ])
+        download_ranged(weights_url, weights_path)
     print(f"Data dir    : {data_dir}", flush=True)
     print(f"Weights path: {weights_path} ({weights_path.stat().st_size / 1e9:.2f} GB)", flush=True)
 
