@@ -31,17 +31,21 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
 def _evaluate_with_precomputed_table(
     model, test_ds, steps: int | None = None, k: int = 10, chunk_size: int = 262_144
 ) -> dict[str, float]:
-    """Low-VRAM single-device JAX eval (works on GPU, TPU, and CPU) passing norm_table as an arg."""
+    """Low-VRAM single-device JAX eval (works on GPU, TPU, and CPU) with 0 GB MLIR capture."""
     import jax
     import jax.numpy as jnp
+    import keras
     import numpy as np
 
     norm_table = _precompute_norm_table_chunked(model, chunk_size=chunk_size)
     discounts = 1.0 / jnp.log2(jnp.arange(2, k + 2, dtype=jnp.float32))
+    all_vars = list(model.trainable_variables) + list(model.non_trainable_variables)
+    var_values = [v.value for v in all_vars]
 
     @jax.jit
-    def eval_step(inputs, targets, table):
-        logits = model.score_with_table(inputs, table)
+    def eval_step(inputs, targets, table, v_vals):
+        with keras.StatelessScope(state_mapping=list(zip(all_vars, v_vals))):
+            logits = model.score_with_table(inputs, table)
         _, top_idx = jax.lax.top_k(logits, k)
         hits = (top_idx == targets[:, None]).astype(jnp.float32)
         hr_sum = jnp.sum(jnp.max(hits, axis=-1))
@@ -56,7 +60,7 @@ def _evaluate_with_precomputed_table(
             break
         x_np = {key: np.asarray(val) for key, val in batch_x.items()}
         y_np = np.asarray(batch_y, dtype=np.int32)
-        hr_s, ndcg_s, cnt = eval_step(x_np, y_np, norm_table)
+        hr_s, ndcg_s, cnt = eval_step(x_np, y_np, norm_table, var_values)
         total_hr += float(hr_s)
         total_ndcg += float(ndcg_s)
         total_users += int(cnt)
