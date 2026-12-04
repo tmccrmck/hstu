@@ -14,8 +14,7 @@
   "dataset_sources": [],
   "competition_sources": [],
   "kernel_sources": [
-    "trentmccormick/hstu-rec-gmaps-us-preprocess",
-    "trentmccormick/hstu-rec-gmaps-us-train-tpu-v4"
+    "trentmccormick/hstu-rec-gmaps-us-preprocess"
   ],
   "model_sources": []
 }

@@ -77,7 +77,14 @@ def main() -> None:
     env["PYTHONPATH"] = f"{REPO_DIR}/src"
 
     data_dir = find_input("vocab_size.txt").parent
-    weights_path = find_input("model.weights.h5")
+    weights_url = os.environ.get("WEIGHTS_URL", "")
+    try:
+        weights_path = find_input("model.weights.h5")
+    except FileNotFoundError:
+        if not weights_url:
+            raise
+        weights_path = Path("/tmp/model.weights.h5")
+        run(["curl", "-fSL", "-o", str(weights_path), weights_url])
     print(f"Data dir    : {data_dir}", flush=True)
     print(f"Weights path: {weights_path} ({weights_path.stat().st_size / 1e9:.2f} GB)", flush=True)
 
