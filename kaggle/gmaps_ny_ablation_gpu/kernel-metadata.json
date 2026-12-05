@@ -1,0 +1,18 @@
+{
+  "id": "trentmccormick/hstu-rec-gmaps-ny-gpu-v11-v12",
+  "title": "HSTU Rec GMaps NY GPU v11 v12",
+  "code_file": "run_ablation_gpu.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "machine_shape": "NvidiaTeslaT4",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "trentmccormick/hstu-rec-gmaps-ny-preprocess"
+  ],
+  "model_sources": []
+}
