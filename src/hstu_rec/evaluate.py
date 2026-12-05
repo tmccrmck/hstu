@@ -9,8 +9,8 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
     import jax.numpy as jnp
     import keras
 
-    if not model.built:
-        model.build({"input_ids": (None, model._max_sequence_length)})
+    if hasattr(model, "ensure_built"):
+        model.ensure_built()
     emb = model.embedding_table.value
     n = int(emb.shape[0])
     policy_dtype = keras.mixed_precision.global_policy().compute_dtype
@@ -31,13 +31,25 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
 
 
 def _evaluate_with_precomputed_table(
-    model, test_ds, steps: int | None = None, k: int = 10, chunk_size: int = 262_144
-) -> dict[str, float]:
-    """Low-VRAM single-device JAX eval (works on GPU, TPU, and CPU) with 0 GB MLIR capture."""
+    model, test_ds, steps: int | None = None, k: int = 10, chunk_size: int = 262_144,
+    item_buckets=None,
+) -> dict:
+    """Single-device JAX eval (GPU, TPU, or CPU) with 0 GB MLIR capture.
+
+    Builds the normalized item table once, then scores batches with a jitted top-k step.
+    Also reports per-slice metrics by user history length and, when ``item_buckets`` is
+    given, by target-POI popularity (head / torso / tail).
+    """
     import jax
     import jax.numpy as jnp
     import keras
     import numpy as np
+    from hstu_rec.slices import (
+        POPULARITY_NAMES,
+        SliceAccumulator,
+        length_bucket_names,
+        length_buckets,
+    )
 
     norm_table = _precompute_norm_table_chunked(model, chunk_size=chunk_size)
     discounts = 1.0 / jnp.log2(jnp.arange(2, k + 2, dtype=jnp.float32))
@@ -50,10 +62,12 @@ def _evaluate_with_precomputed_table(
             logits = model.score_with_table(inputs, table)
         _, top_idx = jax.lax.top_k(logits, k)
         hits = (top_idx == targets[:, None]).astype(jnp.float32)
-        hr_sum = jnp.sum(jnp.max(hits, axis=-1))
-        ndcg_sum = jnp.sum(jnp.sum(hits * discounts[None, :], axis=-1))
-        return hr_sum, ndcg_sum, targets.shape[0]
+        return jnp.max(hits, axis=-1), jnp.sum(hits * discounts[None, :], axis=-1)
 
+    buckets_np = np.asarray(item_buckets, dtype=np.int32) if item_buckets is not None else None
+    max_len = getattr(model, "_max_sequence_length", None)
+    len_names = length_bucket_names(max_len=max_len)
+    acc = SliceAccumulator()
     total_hr = 0.0
     total_ndcg = 0.0
     total_users = 0
@@ -62,16 +76,27 @@ def _evaluate_with_precomputed_table(
             break
         x_np = {key: np.asarray(val) for key, val in batch_x.items()}
         y_np = np.asarray(batch_y, dtype=np.int32)
-        hr_s, ndcg_s, cnt = eval_step(x_np, y_np, norm_table, var_values)
-        total_hr += float(hr_s)
-        total_ndcg += float(ndcg_s)
-        total_users += int(cnt)
+        hits_d, gains_d = eval_step(x_np, y_np, norm_table, var_values)
+        hits = np.asarray(hits_d, dtype=np.float64)
+        gains = np.asarray(gains_d, dtype=np.float64)
+        total_hr += float(hits.sum())
+        total_ndcg += float(gains.sum())
+        total_users += int(y_np.shape[0])
+
+        lb = length_buckets(np.count_nonzero(x_np["input_ids"], axis=1))
+        for b_idx, b_name in len_names.items():
+            acc.add(b_name, hits, gains, lb == b_idx)
+        if buckets_np is not None:
+            pb = buckets_np[y_np]
+            for b_idx, b_name in POPULARITY_NAMES.items():
+                acc.add(f"item {b_name}", hits, gains, pb == b_idx)
 
     denom = max(total_users, 1)
     return {
         "hr@10": total_hr / denom,
         "ndcg@10": total_ndcg / denom,
         "n_users": total_users,
+        "slices": acc.results(),
     }
 
 
@@ -95,26 +120,25 @@ def _pad_dataset_to_batch_size(ds, batch_size: int):
     return ds.map(_pad_batch, num_parallel_calls=tf.data.AUTOTUNE)
 
 
-def evaluate(model, test_ds, steps: int | None = None) -> dict[str, float]:
+def evaluate(model, test_ds, steps: int | None = None, item_buckets=None) -> dict:
     """Compute HR@10 and NDCG@10 over an entire test dataset (or ``steps`` batches).
 
-    Uses ``model.evaluate()`` on small vocabularies and multi-device ModelParallel
-    (e.g. 8x TPU), and switches to a low-VRAM chunked-table JAX path on single-device
-    large vocabularies (GPU or TPU) so ``full_embedding_table()`` is computed once.
+    On a single JAX device, uses the precomputed-table path, which also reports
+    per-slice metrics (history length, and target popularity when ``item_buckets`` is
+    given). Under a multi-device distribution, falls back to sharded ``model.evaluate()``
+    (overall metrics only).
     """
     import keras
 
-    if hasattr(model, "_max_sequence_length") and not model.built:
-        model.build({"input_ids": (None, model._max_sequence_length)})
+    if hasattr(model, "ensure_built"):
+        model.ensure_built()
 
     vocab_size = getattr(model, "_vocab_size_with_pad", 0)
     dist = keras.distribution.distribution()
-    if (
-        keras.backend.backend() == "jax"
-        and dist is None
-        and vocab_size > 500_000
-    ):
-        return _evaluate_with_precomputed_table(model, test_ds, steps=steps)
+    if keras.backend.backend() == "jax" and dist is None:
+        return _evaluate_with_precomputed_table(
+            model, test_ds, steps=steps, item_buckets=item_buckets
+        )
 
     # Cache normalized table in compute_dtype for <=500k vocabs (including DataParallel)
     use_cache = (
@@ -176,7 +200,9 @@ def main(
     config = load_config(config_path)
     if config.training.mixed_precision:
         keras.mixed_precision.set_global_policy(config.training.mixed_precision)
-    num_devices = setup_distribution(config)
+    # Only shard across devices when the catalogue needs it (ModelParallel). Otherwise evaluate
+    # on one device: exact (no padding), and reports per-slice metrics.
+    num_devices = setup_distribution(config) if config.training.shard_embeddings else 1
 
     vocab_size_path = Path(data_dir) / "vocab_size.txt"
     if not vocab_size_path.exists():
@@ -251,8 +277,38 @@ def main(
     if num_devices > 1:
         # Pad final partial batch to batch_size with sample_weight=0.0 instead of dropping users.
         test_ds = _pad_dataset_to_batch_size(test_ds, test_factory.batch_size)
-    results = evaluate(model, test_ds, steps=steps)
+
+    item_buckets = None
+    probs_path = Path(data_dir) / "item_probs.npy"
+    if probs_path.exists():
+        from hstu_rec.slices import popularity_buckets
+        item_buckets = popularity_buckets(np.load(probs_path))
+    results = evaluate(model, test_ds, steps=steps, item_buckets=item_buckets)
 
     print(f"Test users evaluated : {results['n_users']}")
     print(f"HR@10                : {results['hr@10']:.4f}")
     print(f"NDCG@10              : {results['ndcg@10']:.4f}")
+    print_slices(results, item_buckets)
+
+
+def print_slices(results: dict, item_buckets=None) -> None:
+    """Print per-slice metrics (lines start with 'SLICE' so log parsers can grep them)."""
+    import numpy as np
+
+    slices = results.get("slices")
+    if not slices:
+        print("SLICE metrics unavailable (multi-device eval path).")
+        return
+    n_total = max(results["n_users"], 1)
+    if item_buckets is not None:
+        counts = np.bincount(np.asarray(item_buckets), minlength=4)
+        print(
+            "SLICE item buckets = equal thirds of training interactions; "
+            f"#POIs head={counts[1]:,} torso={counts[2]:,} tail={counts[3]:,}"
+        )
+    for name, m in slices.items():
+        share = 100.0 * m["n_users"] / n_total
+        print(
+            f"SLICE {name:<16} users={m['n_users']:>9,} ({share:5.1f}%)  "
+            f"HR@10={m['hr@10']:.4f}  NDCG@10={m['ndcg@10']:.4f}"
+        )

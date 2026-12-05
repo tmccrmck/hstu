@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 
 import keras
+import numpy as np
 
 from hstu_rec.layers import (
     CandidateDistanceBias,
@@ -198,10 +199,28 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             self.hstu.build(seq_shape)
         super().build(input_shape)
 
+    def ensure_built(self) -> None:
+        """Create every weight eagerly with a tiny ``training=True`` call (no full-catalogue work).
+
+        Some sublayers create weights lazily on first call, so ``build()`` alone isn't enough,
+        and that first call must not happen inside a ``jax.jit`` trace.
+        """
+        if getattr(self, "_eager_built", False):
+            return
+        L = self._max_sequence_length
+        # Under a distribution, the batch dim must divide evenly across devices.
+        bs = len(keras.distribution.list_devices()) if keras.distribution.distribution() is not None else 1
+        dummy = {"input_ids": np.zeros((bs, L), dtype=np.int32)}
+        if self.time_bias is not None or self.hour_embedding is not None:
+            dummy["timestamps"] = np.zeros((bs, L), dtype=np.int32)
+        if self.rating_embedding is not None:
+            dummy["ratings"] = np.zeros((bs, L), dtype=np.int32)
+        self(dummy, training=True)
+        self._eager_built = True
+
     def cache_eval_table(self) -> None:
         """Precompute and cache L2-normalized full item embeddings for fast static eval."""
-        if not self.built:
-            self.build({"input_ids": (None, self._max_sequence_length)})
+        self.ensure_built()
         self._cached_norm_table = to_replicated_tensor(
             l2_normalize(self.full_embedding_table()), dtype=self.compute_dtype
         )
