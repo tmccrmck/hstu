@@ -169,8 +169,8 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
                 filepath=weights_path,
                 save_best_only=True,
                 save_weights_only=True,
-                monitor="val_loss",
-                mode="min",
+                monitor="val_ndcg_at_10",
+                mode="max",
             ),
         ],
     )

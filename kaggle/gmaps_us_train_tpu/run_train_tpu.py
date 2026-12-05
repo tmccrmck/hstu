@@ -117,7 +117,7 @@ def main() -> None:
         env=env,
     )
 
-    # Sample nationwide recommendations
+    # Sample nationwide recommendations (check=False so optional inference never fails the run)
     run(
         [
             sys.executable, "-c",
@@ -132,9 +132,7 @@ def main() -> None:
         check=False,
         env=env,
     )
-
-    if weights_path.exists():
-        shutil.copy2(weights_path, OUT_DIR / "gmaps_us_tpu_model.weights.h5")
+    print(f"Final checkpoint persisted at: {weights_path}", flush=True)
 
 
 if __name__ == "__main__":

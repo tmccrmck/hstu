@@ -22,6 +22,11 @@ model:
   use_item_metadata: true
   use_ratings: true
   use_title_embeddings: true
+  use_gated_fusion: true
+  use_semantic_ids: true
+  semantic_id_levels: 3
+  semantic_id_codebook_size: 256
+  semantic_id_aux_weight: 0.0
 
 training:
   batch_size: 512
