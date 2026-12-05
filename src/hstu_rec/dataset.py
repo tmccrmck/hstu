@@ -19,6 +19,7 @@ class DatasetConfig:
     max_geo_cells: int = 65536
     tfrecord_compression: str = ""
     train_windows: int = 1  # >1: also train on older windows of long histories
+    history_profile_len: int = 0  # >0: store this many pre-window visits as `old_ids`
 
 
 @dataclasses.dataclass
@@ -42,6 +43,7 @@ class ModelConfig:
     semantic_id_codebook_size: int = 256
     semantic_id_aux_weight: float = 0.0
     use_gated_fusion: bool = False
+    history_profile: str = "none"  # none | sid | embedding: summary of pre-window visits
 
 
 @dataclasses.dataclass
@@ -81,6 +83,7 @@ class TFRecordDataFactory:
     is_training: bool
     drop_remainder: bool | None = None
     compression_type: str = ""
+    history_profile_len: int = 0
 
     def make(self) -> "tf.data.Dataset":
         import tensorflow as tf  # lazy import
@@ -112,7 +115,9 @@ class TFRecordDataFactory:
             )
         drop_rem = self.is_training if self.drop_remainder is None else self.drop_remainder
         parse_batch = parse_tfrecord_batch_fn(
-            self.max_sequence_length, is_training=self.is_training
+            self.max_sequence_length,
+            is_training=self.is_training,
+            history_profile_len=self.history_profile_len,
         )
         return (
             ds.batch(self.batch_size, drop_remainder=drop_rem)
@@ -121,8 +126,14 @@ class TFRecordDataFactory:
         )
 
 
-def parse_tfrecord_batch_fn(max_sequence_length: int, is_training: bool = False) -> Callable:
-    """Return a function that vector-deserialises a batch of TFRecord examples."""
+def parse_tfrecord_batch_fn(
+    max_sequence_length: int, is_training: bool = False, history_profile_len: int = 0
+) -> Callable:
+    """Return a function that vector-deserialises a batch of TFRecord examples.
+
+    ``history_profile_len > 0`` also parses ``old_ids``: the most recent visits *before*
+    the example's input window (left-padded with 0), used for long-term history profiles.
+    """
     import tensorflow as tf  # lazy import
 
     target_key = "target_ids" if is_training else "target_id"
@@ -133,6 +144,8 @@ def parse_tfrecord_batch_fn(max_sequence_length: int, is_training: bool = False)
         "ratings":    tf.io.FixedLenFeature([max_sequence_length], tf.int64),
         target_key:   tf.io.FixedLenFeature(target_shape, tf.int64),
     }
+    if history_profile_len > 0:
+        feature_spec["old_ids"] = tf.io.FixedLenFeature([history_profile_len], tf.int64)
 
     def _parse_batch(serialized_batch: "tf.Tensor"):
         parsed = tf.io.parse_example(serialized_batch, feature_spec)
@@ -143,7 +156,10 @@ def parse_tfrecord_batch_fn(max_sequence_length: int, is_training: bool = False)
             target = tf.cast(parsed["target_ids"], tf.int32)
         else:
             target = tf.cast(tf.squeeze(parsed["target_id"], axis=-1), tf.int32)
-        return {"input_ids": input_ids, "timestamps": timestamps, "ratings": ratings}, target
+        x = {"input_ids": input_ids, "timestamps": timestamps, "ratings": ratings}
+        if history_profile_len > 0:
+            x["old_ids"] = tf.cast(parsed["old_ids"], tf.int32)
+        return x, target
 
     return _parse_batch
 
@@ -210,6 +226,7 @@ def make_data_factory(config: Config, data_dir: str, split: str) -> TFRecordData
         max_sequence_length=config.model.max_sequence_length,
         is_training=(split == "train"),
         compression_type=config.dataset.tfrecord_compression,
+        history_profile_len=config.dataset.history_profile_len,
     )
 
 

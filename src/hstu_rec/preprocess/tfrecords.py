@@ -161,12 +161,18 @@ def write_tfrecords_from_arrays(
     num_train_shards: int = 1,
     compression: str = "",
     train_windows: int = 1,
+    history_profile_len: int = 0,
+    fixed_item_map: dict[str, int] | None = None,
 ) -> None:
     """Memory-efficient NumPy-native TFRecord writer (scales to all 51 US states).
 
     ``train_windows > 1`` additionally writes older, non-overlapping windows of long
     histories as extra training examples (see :func:`window_bounds`), so interactions
     beyond the most recent ``max_seq_len`` are still used as training targets.
+
+    ``history_profile_len > 0`` adds an ``old_ids`` feature to every example: the most
+    recent ``history_profile_len`` visits strictly *before* that example's input window
+    (left-padded with 0), for long-term history profiles.
 
     Sorts compact ``int32``/``int64`` arrays directly via ``np.lexsort`` and writes
     sharded ``train-*.tfrecord`` (or single ``train.tfrecord`` when ``num_train_shards == 1``)
@@ -175,39 +181,66 @@ def write_tfrecords_from_arrays(
     import numpy as np
     import tensorflow as tf  # lazy import
 
-    def _make_eval_example(input_ids, timestamps, ratings, target_id):
-        return tf.train.Example(features=tf.train.Features(feature={
+    def _make_eval_example(input_ids, timestamps, ratings, target_id, old_ids=None):
+        feats = {
             "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
             "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
             "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
             "target_id":  tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
-        }))
+        }
+        if old_ids is not None:
+            feats["old_ids"] = tf.train.Feature(int64_list=tf.train.Int64List(value=old_ids))
+        return tf.train.Example(features=tf.train.Features(feature=feats))
 
-    def _make_train_example(input_ids, timestamps, ratings, target_ids):
-        return tf.train.Example(features=tf.train.Features(feature={
+    def _make_train_example(input_ids, timestamps, ratings, target_ids, old_ids=None):
+        feats = {
             "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
             "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
             "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
             "target_ids": tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
-        }))
+        }
+        if old_ids is not None:
+            feats["old_ids"] = tf.train.Feature(int64_list=tf.train.Int64List(value=old_ids))
+        return tf.train.Example(features=tf.train.Features(feature=feats))
+
+    K = int(history_profile_len)
+
+    def _old(before: list[int]):
+        """Most recent K visits strictly before an input window (None when disabled)."""
+        return _pad_left(before, K) if K > 0 else None
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     # Remap surviving raw item codes to deterministic sorted 1..vocab_size IDs
+    # (or reuse a caller-supplied parent_asin -> item_id table so cached metadata stays aligned).
     surviving_codes = np.unique(g_np)
-    surviving_asins = sorted(gid_list[int(c)] for c in surviving_codes)
-    asin_to_new_id = {asin: idx + 1 for idx, asin in enumerate(surviving_asins)}
-    vocab_size = len(surviving_asins)
+    if fixed_item_map is not None:
+        missing = [gid_list[int(c)] for c in surviving_codes if gid_list[int(c)] not in fixed_item_map]
+        if missing:
+            raise RuntimeError(
+                f"{len(missing)} surviving items missing from fixed_item_map (e.g. {missing[:3]})"
+            )
+        asin_to_new_id = fixed_item_map
+        vocab_size = max(fixed_item_map.values())
+        ordered = sorted(fixed_item_map.items(), key=lambda kv: kv[1])
+        item_map_df = pd.DataFrame(
+            {"parent_asin": [a for a, _ in ordered], "item_id": np.array([i for _, i in ordered], dtype=np.int32)}
+        )
+    else:
+        surviving_asins = sorted(gid_list[int(c)] for c in surviving_codes)
+        asin_to_new_id = {asin: idx + 1 for idx, asin in enumerate(surviving_asins)}
+        vocab_size = len(surviving_asins)
+        item_map_df = pd.DataFrame(
+            {"parent_asin": surviving_asins, "item_id": np.arange(1, vocab_size + 1, dtype=np.int32)}
+        )
 
     code_remap = np.zeros(len(gid_list), dtype=np.int32)
     for c in surviving_codes:
         code_remap[int(c)] = asin_to_new_id[gid_list[int(c)]]
     item_ids_all = code_remap[g_np]
 
-    pd.DataFrame(
-        {"parent_asin": surviving_asins, "item_id": np.arange(1, vocab_size + 1, dtype=np.int32)}
-    ).to_parquet(out / "item_map.parquet", index=False)
+    item_map_df.to_parquet(out / "item_map.parquet", index=False)
     (out / "vocab_size.txt").write_text(str(vocab_size))
 
     # Sort by (user_code, timestamp) purely in NumPy
@@ -243,20 +276,24 @@ def write_tfrecords_from_arrays(
             ts = t_s[st:en].tolist()
             rat = r_s[st:en].tolist()
 
+            test_in = seq[:-1]
             test_writer.write(
                 _make_eval_example(
-                    _pad_left(seq[:-1], max_seq_len),
+                    _pad_left(test_in, max_seq_len),
                     _pad_left(ts[:-1], max_seq_len),
                     _pad_left(rat[:-1], max_seq_len),
                     seq[-1],
+                    _old(test_in[: max(0, len(test_in) - max_seq_len)]),
                 ).SerializeToString()
             )
+            val_in = seq[:-2]
             val_writer.write(
                 _make_eval_example(
-                    _pad_left(seq[:-2], max_seq_len),
+                    _pad_left(val_in, max_seq_len),
                     _pad_left(ts[:-2], max_seq_len),
                     _pad_left(rat[:-2], max_seq_len),
                     seq[-2],
+                    _old(val_in[: max(0, len(val_in) - max_seq_len)]),
                 ).SerializeToString()
             )
             train_seq = seq[:-2]
@@ -272,6 +309,7 @@ def write_tfrecords_from_arrays(
                         _pad_left(w_ts[:-1], max_seq_len),
                         _pad_left(w_rat[:-1], max_seq_len),
                         _pad_left(w_seq[1:], max_seq_len),
+                        _old(train_seq[:ws]),
                     ).SerializeToString()
                 )
                 n_train_examples += 1

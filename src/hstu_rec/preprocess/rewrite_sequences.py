@@ -21,6 +21,7 @@ REGENERATED = {"item_map.parquet", "vocab_size.txt", "item_probs.npy", "val.tfre
 
 
 def main(config_path: str | None = None, output_dir: str | None = None, reuse_dir: str | None = None) -> None:
+    import numpy as np
     import pandas as pd
 
     from hstu_rec.dataset import load_config
@@ -46,6 +47,8 @@ def main(config_path: str | None = None, output_dir: str | None = None, reuse_di
         download_cache_dir=Path(tempfile.gettempdir()) / f"gmaps_rewrite_{config.dataset.name}",
         cleanup_downloads=multi_state,
     )
+    old_map = pd.read_parquet(reuse / "item_map.parquet")
+    fixed_item_map = dict(zip(old_map["parent_asin"], old_map["item_id"].astype(int)))
     tfr.write_tfrecords_from_arrays(
         u_np, g_np, t_np, r_np, gid_list,
         max_seq_len=config.model.max_sequence_length,
@@ -53,17 +56,10 @@ def main(config_path: str | None = None, output_dir: str | None = None, reuse_di
         num_train_shards=config.dataset.num_train_shards,
         compression=config.dataset.tfrecord_compression,
         train_windows=config.dataset.train_windows,
+        history_profile_len=config.dataset.history_profile_len,
+        fixed_item_map=fixed_item_map,
     )
-
-    # The reused metadata is only valid if the item vocabulary is identical.
-    new_map = pd.read_parquet(out / "item_map.parquet")
-    old_map = pd.read_parquet(reuse / "item_map.parquet")
-    if not new_map.equals(old_map):
-        raise RuntimeError(
-            f"Item vocabulary changed ({len(old_map):,} -> {len(new_map):,} items); "
-            "cannot reuse metadata. Run full preprocessing instead."
-        )
-    print(f"Item vocabulary identical ({len(new_map):,} items); reusing metadata from {reuse}")
+    print(f"Aligned {len(np.unique(g_np)):,} active items to {len(fixed_item_map):,}-item map from {reuse}")
 
     copied = 0
     for src in reuse.iterdir():

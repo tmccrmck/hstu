@@ -4,7 +4,8 @@ dataset:
   review_url: https://mcauleylab.ucsd.edu/public_datasets/gdrive/googlelocal/review-New_York_10.json.gz
   meta_url: https://mcauleylab.ucsd.edu/public_datasets/gdrive/googlelocal/meta-New_York.json.gz
   min_interactions: 10
-  train_windows: 8   # also train on older 50-item windows (covers histories up to ~400)
+  train_windows: 8          # also train on older 50-item windows (covers histories up to ~400)
+  history_profile_len: 150  # store up to 150 pre-window visits as old_ids (L=50 + 150 = 200)
 
 model:
   vocab_size: null

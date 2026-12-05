@@ -10,6 +10,7 @@ from hstu_rec.layers import (
     CandidateDistanceBias,
     ItemMetadataEncoder,
     LastNonPaddingToken,
+    HistoryProfileEncoder,
     RelativeBucketedTimeAndPositionBasedBias,
     RelativeSpatialDistanceBias,
     TimestampHSTU,
@@ -47,6 +48,8 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         semantic_codebook_size: int = 256,
         semantic_id_aux_weight: float = 0.0,
         use_gated_fusion: bool = False,
+        history_profile: str = "none",
+        profile_semantic_ids=None,
         **kwargs,
     ):
         super().__init__(name="hstu_rec", **kwargs)
@@ -101,6 +104,21 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 )
                 head.build((None, None, model_dim))
                 self.sem_heads.append(head)
+        self._history_profile_mode = history_profile if history_profile not in (None, "none") else None
+        self.history_profile = (
+            HistoryProfileEncoder(
+                self._history_profile_mode,
+                model_dim,
+                sem_l1_codes=(
+                    None if profile_semantic_ids is None
+                    else np.asarray(profile_semantic_ids)[:, 0]
+                ),
+                codebook_size=semantic_codebook_size,
+                name="history_profile",
+            )
+            if self._history_profile_mode is not None
+            else None
+        )
         self.rating_embedding = (
             keras.layers.Embedding(6, model_dim, name="rating_embedding")
             if use_ratings
@@ -215,6 +233,8 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             dummy["timestamps"] = np.zeros((bs, L), dtype=np.int32)
         if self.rating_embedding is not None:
             dummy["ratings"] = np.zeros((bs, L), dtype=np.int32)
+        if self.history_profile is not None:
+            dummy["old_ids"] = np.zeros((bs, 1), dtype=np.int32)
         self(dummy, training=True)
         self._eager_built = True
 
@@ -274,6 +294,12 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             action_embeddings = (
                 periodic if action_embeddings is None else action_embeddings + periodic
             )
+        if self.history_profile is not None and "old_ids" in inputs:
+            old_ids = keras.ops.cast(inputs["old_ids"], "int32")
+            item_emb = self.embed_items(old_ids) if self._history_profile_mode == "embedding" else None
+            prof = keras.ops.cast(self.history_profile(old_ids, item_emb=item_emb), self.compute_dtype)
+            prof = keras.ops.expand_dims(prof, 1) * mask_c  # broadcast to every real position
+            action_embeddings = prof if action_embeddings is None else action_embeddings + prof
 
         return self.hstu(
             input_ids,
@@ -396,6 +422,8 @@ def build_model(
     semantic_codebook_size: int = 256,
     semantic_id_aux_weight: float = 0.0,
     use_gated_fusion: bool = False,
+    history_profile: str = "none",
+    profile_semantic_ids=None,
 ) -> HSTURecommender:
     """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
     if train_steps is not None and train_steps > 0:
@@ -434,6 +462,8 @@ def build_model(
         semantic_codebook_size=semantic_codebook_size,
         semantic_id_aux_weight=semantic_id_aux_weight,
         use_gated_fusion=use_gated_fusion,
+        history_profile=history_profile,
+        profile_semantic_ids=profile_semantic_ids,
     )
     model.compile(
         optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2),

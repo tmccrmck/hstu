@@ -221,12 +221,12 @@ def main(
         from hstu_rec.preprocess.metadata import load_title_embeddings
         title_embeddings = load_title_embeddings(data_dir, as_float16=True)
 
-    semantic_ids = None
-    if config.model.use_semantic_ids:
+    sid_arr = None
+    if config.model.use_semantic_ids or config.model.history_profile == "sid":
         from hstu_rec.preprocess.semantic_ids import load_or_build_semantic_ids, load_semantic_ids
-        semantic_ids = load_semantic_ids(Path(model_path).parent, vocab_size=vocab_size)
-        if semantic_ids is None:
-            semantic_ids = load_or_build_semantic_ids(
+        sid_arr = load_semantic_ids(Path(model_path).parent, vocab_size=vocab_size)
+        if sid_arr is None:
+            sid_arr = load_or_build_semantic_ids(
                 data_dir=data_dir,
                 item_metadata=item_metadata,
                 title_embeddings=title_embeddings,
@@ -251,10 +251,12 @@ def main(
         use_spatial_bias=config.model.use_spatial_bias,
         use_periodic_time=config.model.use_periodic_time,
         use_candidate_distance_bias=config.model.use_candidate_distance_bias,
-        semantic_ids=semantic_ids,
+        semantic_ids=sid_arr if config.model.use_semantic_ids else None,
         semantic_codebook_size=config.model.semantic_id_codebook_size,
         semantic_id_aux_weight=config.model.semantic_id_aux_weight,
         use_gated_fusion=config.model.use_gated_fusion,
+        history_profile=config.model.history_profile,
+        profile_semantic_ids=sid_arr if config.model.history_profile == "sid" else None,
     )
 
     # Build weights in O(B*L) without materializing the full vocab table, then load checkpoint.
@@ -264,6 +266,8 @@ def main(
         dummy["timestamps"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
     if config.model.use_ratings:
         dummy["ratings"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
+    if config.model.history_profile not in (None, "none"):
+        dummy["old_ids"] = np.zeros((dummy_bs, max(1, config.dataset.history_profile_len)), dtype=np.int32)
     model(dummy, training=True)
     model.load_weights(model_path)
 

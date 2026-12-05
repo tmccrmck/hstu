@@ -95,6 +95,50 @@ class LastNonPaddingToken(keras.layers.Layer):
         return keras.ops.sum(inputs * one_hot, axis=1)
 
 
+class HistoryProfileEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
+    """Fixed-cost summary of a user's visits *before* the attention window (``old_ids``).
+
+    Modes:
+      - ``"sid"``: distribution of level-1 Semantic ID clusters (~11 km regions x place types
+        on NY) over the older visits, plus ``log1p(#older visits)``.
+      - ``"embedding"``: mean of the (fused) item embeddings of the older visits.
+
+    The output projection is zero-initialized, so a model with a profile starts out exactly
+    equal to the same model without one. Users with no older visits get a zero vector.
+    """
+
+    def __init__(self, mode: str, out_dim: int, sem_l1_codes=None, codebook_size: int = 256, **kwargs):
+        super().__init__(**kwargs)
+        if mode not in ("sid", "embedding"):
+            raise ValueError(f"Unknown history_profile mode: {mode}")
+        self._mode = mode
+        self._codebook_size = int(codebook_size)
+        if mode == "sid":
+            if sem_l1_codes is None:
+                raise ValueError("history_profile='sid' requires semantic IDs")
+            self._l1 = add_static_table(self, "profile_l1_codes", np.asarray(sem_l1_codes, dtype=np.int32), dtype="int32")
+            in_dim = self._codebook_size + 1  # cluster distribution + log-count
+        else:
+            in_dim = out_dim
+        self.proj = keras.layers.Dense(out_dim, use_bias=False, kernel_initializer="zeros", name="profile_proj")
+        self.proj.build((None, in_dim))
+        self.built = True
+
+    def call(self, old_ids, item_emb=None):
+        valid = keras.ops.cast(keras.ops.not_equal(old_ids, 0), self.compute_dtype)  # (B, K)
+        n = keras.ops.sum(valid, axis=1, keepdims=True)                              # (B, 1)
+        denom = keras.ops.maximum(n, 1.0)
+        if self._mode == "sid":
+            codes = keras.ops.take(self._l1, old_ids, axis=0)                        # (B, K), 0 = pad
+            onehot = keras.ops.one_hot(codes, self._codebook_size + 1, dtype=self.compute_dtype)[..., 1:]
+            dist = keras.ops.sum(onehot * keras.ops.expand_dims(valid, -1), axis=1) / denom
+            feats = keras.ops.concatenate([dist, keras.ops.log1p(n) / np.log(500.0)], axis=-1)
+        else:
+            e = keras.ops.cast(item_emb, self.compute_dtype)
+            feats = keras.ops.sum(e * keras.ops.expand_dims(valid, -1), axis=1) / denom
+        return self.proj(feats)
+
+
 class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
     """Maps item IDs to projected category, geo, and/or MiniLM title embeddings.
 
