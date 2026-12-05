@@ -1,0 +1,17 @@
+{
+  "id": "trentmccormick/hstu-rec-gmaps-ny-windows-data",
+  "title": "HSTU Rec GMaps NY Windows Data",
+  "code_file": "run_windows_data.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "trentmccormick/hstu-rec-gmaps-ny-preprocess"
+  ],
+  "model_sources": []
+}

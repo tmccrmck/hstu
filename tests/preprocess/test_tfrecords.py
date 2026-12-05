@@ -150,3 +150,27 @@ def test_input_ids_left_padded_and_targets_real(five_users_df, tmp_path):
                 assert tid >= 1  # real next-item target
         count += 1
     assert count == 5
+
+
+def test_window_bounds_single_window_matches_legacy():
+    from hstu_rec.preprocess.tfrecords import window_bounds
+    # Legacy: inputs train_seq[:-1][-L:], targets train_seq[1:][-L:] -> last L+1 items
+    assert window_bounds(120, 50, 1) == [(69, 120)]
+    assert window_bounds(10, 50, 1) == [(0, 10)]
+    assert window_bounds(1, 50, 1) == []
+
+
+def test_window_bounds_cover_every_target_once():
+    from hstu_rec.preprocess.tfrecords import window_bounds
+    n, L = 237, 50
+    bounds = window_bounds(n, L, 100)
+    targets = [t for s, e in bounds for t in range(s + 1, e)]
+    assert sorted(targets) == list(range(1, n))  # every position except the first, exactly once
+    assert all(e - s <= L + 1 for s, e in bounds)
+    assert bounds[0] == (n - L - 1, n)
+
+
+def test_window_bounds_respects_cap():
+    from hstu_rec.preprocess.tfrecords import window_bounds
+    assert len(window_bounds(1000, 50, 8)) == 8
+    assert len(window_bounds(60, 50, 8)) == 2

@@ -85,6 +85,7 @@ def main(config_path: str | None = None, output_dir: str | None = None) -> None:
             output_dir=output_dir,
             num_train_shards=config.dataset.num_train_shards,
             compression=config.dataset.tfrecord_compression,
+            train_windows=config.dataset.train_windows,
         )
 
         if meta_urls:

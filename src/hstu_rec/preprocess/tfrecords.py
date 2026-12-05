@@ -5,6 +5,27 @@ from pathlib import Path
 import pandas as pd
 
 
+def window_bounds(n: int, max_seq_len: int, max_windows: int = 1) -> list[tuple[int, int]]:
+    """Slices ``[start, end)`` of a length-``n`` training sequence, one per training example.
+
+    Each window holds up to ``max_seq_len + 1`` items (inputs ``w[:-1]``, targets ``w[1:]``).
+    Window 0 is the most recent (identical to the single-window behaviour); window ``k``
+    ends where window ``k-1``'s targets begin, so every target appears exactly once.
+    Windows with fewer than 2 items are skipped.
+    """
+    bounds = []
+    end = n
+    for _ in range(max(1, max_windows)):
+        start = max(0, end - max_seq_len - 1)
+        if end - start < 2:
+            break
+        bounds.append((start, end))
+        end -= max_seq_len
+        if start == 0:
+            break
+    return bounds
+
+
 def _pad_left(seq: list[int], max_len: int) -> list[int]:
     """Left-pad sequence with zeros to max_len, or truncate from the left."""
     if len(seq) >= max_len:
@@ -123,6 +144,10 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     item_probs = np.zeros(vocab_size + 1, dtype=np.float32)
     item_probs[1:] = (smoothed / smoothed.sum()).astype(np.float32)
     np.save(out / "item_probs.npy", item_probs)
+    print(
+        f"Wrote {n_train_examples:,} training examples (train_windows={train_windows}) "
+        f"covering {int(train_counts.sum()):,} target interactions"
+    )
 
 
 def write_tfrecords_from_arrays(
@@ -135,8 +160,13 @@ def write_tfrecords_from_arrays(
     output_dir: str | Path,
     num_train_shards: int = 1,
     compression: str = "",
+    train_windows: int = 1,
 ) -> None:
     """Memory-efficient NumPy-native TFRecord writer (scales to all 51 US states).
+
+    ``train_windows > 1`` additionally writes older, non-overlapping windows of long
+    histories as extra training examples (see :func:`window_bounds`), so interactions
+    beyond the most recent ``max_seq_len`` are still used as training targets.
 
     Sorts compact ``int32``/``int64`` arrays directly via ``np.lexsort`` and writes
     sharded ``train-*.tfrecord`` (or single ``train.tfrecord`` when ``num_train_shards == 1``)
@@ -194,6 +224,7 @@ def write_tfrecords_from_arrays(
 
     writer_opts = tf.io.TFRecordOptions(compression_type=compression) if compression else None
     train_counts = np.zeros(vocab_size + 1, dtype=np.float64)
+    n_train_examples = 0
     if num_train_shards <= 1:
         train_writers = [tf.io.TFRecordWriter(str(out / "train.tfrecord"), options=writer_opts)]
     else:
@@ -231,17 +262,19 @@ def write_tfrecords_from_arrays(
             train_seq = seq[:-2]
             train_ts = ts[:-2]
             train_rat = rat[:-2]
-            if len(train_seq) >= 2:
-                for iid in train_seq[1:][-max_seq_len:]:
+            for w_idx, (ws, we) in enumerate(window_bounds(len(train_seq), max_seq_len, train_windows)):
+                w_seq, w_ts, w_rat = train_seq[ws:we], train_ts[ws:we], train_rat[ws:we]
+                for iid in w_seq[1:]:
                     train_counts[iid] += 1.0
-                train_writers[user_idx % len(train_writers)].write(
+                train_writers[(user_idx + w_idx) % len(train_writers)].write(
                     _make_train_example(
-                        _pad_left(train_seq[:-1], max_seq_len),
-                        _pad_left(train_ts[:-1], max_seq_len),
-                        _pad_left(train_rat[:-1], max_seq_len),
-                        _pad_left(train_seq[1:], max_seq_len),
+                        _pad_left(w_seq[:-1], max_seq_len),
+                        _pad_left(w_ts[:-1], max_seq_len),
+                        _pad_left(w_rat[:-1], max_seq_len),
+                        _pad_left(w_seq[1:], max_seq_len),
                     ).SerializeToString()
                 )
+                n_train_examples += 1
     finally:
         for w in train_writers:
             w.close()
@@ -252,3 +285,7 @@ def write_tfrecords_from_arrays(
     item_probs = np.zeros(vocab_size + 1, dtype=np.float32)
     item_probs[1:] = (smoothed / smoothed.sum()).astype(np.float32)
     np.save(out / "item_probs.npy", item_probs)
+    print(
+        f"Wrote {n_train_examples:,} training examples (train_windows={train_windows}) "
+        f"covering {int(train_counts.sum()):,} target interactions"
+    )

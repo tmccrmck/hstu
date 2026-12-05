@@ -18,6 +18,7 @@ class DatasetConfig:
     num_train_shards: int = 1
     max_geo_cells: int = 65536
     tfrecord_compression: str = ""
+    train_windows: int = 1  # >1: also train on older windows of long histories
 
 
 @dataclasses.dataclass
