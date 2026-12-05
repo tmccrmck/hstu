@@ -86,8 +86,14 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
 
     item_probs = None
     probs_path = Path(data_dir) / "item_probs.npy"
-    if config.training.use_in_batch_negatives and probs_path.exists():
-        item_probs = np.load(probs_path)
+    if config.training.use_in_batch_negatives:
+        if probs_path.exists():
+            item_probs = np.load(probs_path)
+        else:
+            print(
+                f"WARNING: use_in_batch_negatives=True but {probs_path} not found; "
+                "log-Q popularity correction disabled."
+            )
 
     item_metadata = None
     if config.model.use_item_metadata:
@@ -108,6 +114,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
             title_embeddings=title_embeddings,
             num_levels=config.model.semantic_id_levels,
             codebook_size=config.model.semantic_id_codebook_size,
+            vocab_size=vocab_size,
         )
         os.makedirs(config.training.model_dir, exist_ok=True)
         write_semantic_ids(config.training.model_dir, semantic_ids)

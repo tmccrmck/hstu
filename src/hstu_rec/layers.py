@@ -31,7 +31,14 @@ def add_static_table(layer: keras.layers.Layer, name: str, arr, dtype: str):
     device variable directly without capturing multi-GB arrays in MLIR/XLA or
     JIT-compiling a Python closure (which fails on Python 3.13 / older Keras).
     """
-    arr_np = np.asarray(arr, dtype=dtype if dtype != "bfloat16" else np.float32)
+    if dtype == "bfloat16":
+        try:
+            import ml_dtypes
+            arr_np = np.asarray(arr, dtype=ml_dtypes.bfloat16)
+        except ImportError:
+            arr_np = np.asarray(arr, dtype=np.float32)
+    else:
+        arr_np = np.asarray(arr, dtype=dtype)
     w = layer.add_weight(
         name=name,
         shape=arr_np.shape,
@@ -51,6 +58,11 @@ class _TrainableOnlySerializationMixin:
             store[str(i)] = v.numpy()
 
     def load_own_variables(self, store):
+        if len(store.keys()) != len(self._trainable_variables):
+            raise ValueError(
+                f"Layer '{self.name}' expected {len(self._trainable_variables)} trainable "
+                f"variables, but checkpoint contains {len(store.keys())}."
+            )
         for i, v in enumerate(self._trainable_variables):
             v.assign(store[str(i)])
 
@@ -63,21 +75,6 @@ def to_replicated_tensor(arr, dtype: str):
         layout = keras.distribution.TensorLayout(
             axes=(None,) * len(t.shape), device_mesh=dist.device_mesh
         )
-        t = keras.distribution.distribute_tensor(t, layout)
-    return t
-
-
-def to_sharded_tensor(arr, dtype: str, axis: int = -1):
-    """Shard a static 2D lookup table along ``axis`` when ModelParallel is active, else replicate."""
-    t = keras.ops.convert_to_tensor(arr, dtype=dtype)
-    dist = keras.distribution.distribution()
-    if dist is not None and hasattr(dist, "device_mesh") and dist.device_mesh is not None:
-        mesh = dist.device_mesh
-        ax = axis % len(t.shape)
-        axes = [None] * len(t.shape)
-        if isinstance(dist, keras.distribution.ModelParallel) and t.shape[ax] % mesh.shape[0] == 0:
-            axes[ax] = mesh.axis_names[0]
-        layout = keras.distribution.TensorLayout(axes=tuple(axes), device_mesh=mesh)
         t = keras.distribution.distribute_tensor(t, layout)
     return t
 
@@ -116,6 +113,7 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self._out_dim = int(out_dim)
         self._gated = bool(gated)
         self._has_meta = meta is not None
         self._has_titles = title_embs is not None
@@ -160,22 +158,40 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             sem_arr = np.asarray(semantic_ids, dtype=np.int32)
             self._num_sem_levels = int(sem_arr.shape[1])
             self._sem_ids = add_static_table(self, "sem_ids", sem_arr, dtype="int32")
-            sem_dim = min(64, max(16, out_dim // 2))
+            self._sem_dim = min(64, max(16, out_dim // 2))
             self.sem_embs = [
                 keras.layers.Embedding(
-                    int(semantic_codebook_size) + 1, sem_dim, name=f"sem_emb_{i}"
+                    int(semantic_codebook_size) + 1, self._sem_dim, name=f"sem_emb_{i}"
                 )
                 for i in range(self._num_sem_levels)
             ]
             self.sem_proj = keras.layers.Dense(out_dim, use_bias=False, name="sem_proj")
         if self._gated:
-            n_comps = 1 + int(self._has_meta) + int(self._has_geo) + int(self._has_titles) + int(self._has_sem)
+            self._n_comps = 1 + int(self._has_meta) + int(self._has_geo) + int(self._has_titles) + int(self._has_sem)
             self.fusion_gate = keras.layers.Dense(
-                n_comps,
+                self._n_comps,
                 kernel_initializer="zeros",
                 bias_initializer="zeros",
                 name="fusion_gate",
             )
+
+    def build(self, input_shape):
+        if self._has_meta:
+            self.cat_emb.build(input_shape)
+            self.brand_emb.build(input_shape)
+            self.price_emb.build(input_shape)
+            self.meta_proj.build((*input_shape, 40))
+        if self._has_geo:
+            self.geo_proj.build((*input_shape, 48))
+        if self._has_titles:
+            self.title_proj.build((*input_shape, int(self._title_embs.shape[-1])))
+        if self._has_sem:
+            for emb in self.sem_embs:
+                emb.build(input_shape)
+            self.sem_proj.build((*input_shape, self._num_sem_levels * self._sem_dim))
+        if self._gated:
+            self.fusion_gate.build((*input_shape, self._n_comps * self._out_dim))
+        super().build(input_shape)
 
     def _parts(self, item_ids) -> list:
         parts = []
@@ -232,24 +248,11 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             out = term if out is None else out + term
         return out
 
-    def call(self, item_ids):
-        """Sum of side-information embeddings (ungated; kept for backward compatibility)."""
-        out = None
-        for p in self._parts(item_ids):
-            out = p if out is None else out + p
-        return out
-
     def fused(self, item_ids, base):
         return self._fuse(base, self._parts(item_ids))
 
     def fused_chunk(self, start: int, end: int, base_chunk):
         return self._fuse(base_chunk, self._chunk_parts(start, end))
-
-    def _chunk_table(self, start: int, end: int):
-        out = None
-        for p in self._chunk_parts(start, end):
-            out = p if out is None else out + p
-        return out
 
     def full_fused_table(self, base_table, chunk_size: int = 262_144):
         n = int(base_table.shape[0])
@@ -259,20 +262,6 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             self.fused_chunk(s, min(s + chunk_size, n), base_table[s : min(s + chunk_size, n)])
             for s in range(0, n, chunk_size)
         ]
-        return keras.ops.concatenate(chunks, axis=0)
-
-    def full_table(self, chunk_size: int = 262_144):
-        if self._has_meta:
-            n = self._cat_ids.shape[0]
-        elif self._has_geo:
-            n = self._geo_fourier.shape[0]
-        elif self._has_titles:
-            n = self._title_embs.shape[0]
-        else:
-            n = self._sem_ids.shape[0]
-        if n <= chunk_size:
-            return self._chunk_table(0, n)
-        chunks = [self._chunk_table(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
         return keras.ops.concatenate(chunks, axis=0)
 
 
@@ -307,6 +296,9 @@ class RelativeSpatialDistanceBias(_TrainableOnlySerializationMixin, keras.layers
     """Per-head log-bucketed pairwise distance attention bias ``(B, H, L, L)`` (or ``(B, L, L)``)."""
 
     def __init__(self, latitudes, longitudes, num_buckets: int = 32, num_heads: int = 1, **kwargs):
+        # Pin float32 so Keras mixed_precision never autocasts unit-sphere coords to fp16/bf16
+        # (bf16 has ~50 km ULP on Earth's radius, collapsing nearby POIs to 0 km).
+        kwargs.setdefault("dtype", "float32")
         super().__init__(**kwargs)
         self._num_buckets = num_buckets
         self._num_heads = num_heads
@@ -345,6 +337,8 @@ class CandidateDistanceBias(_TrainableOnlySerializationMixin, keras.layers.Layer
     """User-conditioned multi-modal distance logit bias (last-place + centroid + min-to-history)."""
 
     def __init__(self, latitudes, longitudes, num_buckets: int = 32, model_dim: int | None = None, **kwargs):
+        # Pin float32 so unit-sphere distances and 1e9 masks never quantize or overflow in fp16/bf16.
+        kwargs.setdefault("dtype", "float32")
         super().__init__(**kwargs)
         self._num_buckets = num_buckets
         lats = np.asarray(latitudes, dtype=np.float32)
@@ -459,7 +453,6 @@ class CandidateDistanceBias(_TrainableOnlySerializationMixin, keras.layers.Layer
             h_pts = keras.ops.take(self._pts, seq_ids, axis=0)    # (B, L, 3)
             h_v = keras.ops.take(self._valid, seq_ids, axis=0)    # (B, L)
             t_pts = keras.ops.reshape(p2, (-1, seq_len, 3))       # (B, L, 3)
-            t_v = keras.ops.reshape(v2, (-1, seq_len))            # (B, L)
             d_all = _chord_dist_km(keras.ops.expand_dims(t_pts, 2), keras.ops.expand_dims(h_pts, 1))  # (B, L, L)
             causal = keras.ops.tril(keras.ops.ones((seq_len, seq_len), dtype="bool"))
             valid_ht = keras.ops.logical_and(keras.ops.expand_dims(h_v, 1), keras.ops.expand_dims(causal, 0))
@@ -720,6 +713,10 @@ class HSTUBlock(keras.layers.Layer):
         self._input_layer_norm.build(inputs_shape)
 
         hidden_dim = inputs_shape[-1]
+        if hidden_dim % self._num_heads != 0:
+            raise ValueError(
+                f"hidden_dim ({hidden_dim}) must be divisible by num_heads ({self._num_heads})."
+            )
         head_dim = hidden_dim // self._num_heads
 
         # Fused u/q/k/v projection: 1 GEMM instead of 4 per HSTU layer

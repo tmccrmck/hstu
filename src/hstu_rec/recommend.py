@@ -115,7 +115,7 @@ def main(
     semantic_ids = None
     if config.model.use_semantic_ids:
         from hstu_rec.preprocess.semantic_ids import load_or_build_semantic_ids, load_semantic_ids
-        semantic_ids = load_semantic_ids(Path(model_path).parent)
+        semantic_ids = load_semantic_ids(Path(model_path).parent, vocab_size=vocab_size)
         if semantic_ids is None:
             semantic_ids = load_or_build_semantic_ids(
                 data_dir=data_dir,
@@ -123,6 +123,7 @@ def main(
                 title_embeddings=title_embeddings,
                 num_levels=config.model.semantic_id_levels,
                 codebook_size=config.model.semantic_id_codebook_size,
+                vocab_size=vocab_size,
             )
 
     model = build_model(
@@ -152,7 +153,7 @@ def main(
         dummy["timestamps"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
     if config.model.use_ratings:
         dummy["ratings"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
-    model(dummy, training=False)
+    model(dummy, training=True)
     model.load_weights(model_path)
 
     recs = recommend_ids(

@@ -51,6 +51,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         super().__init__(name="hstu_rec", **kwargs)
         self._vocab_size = vocab_size
         self._vocab_size_with_pad = vocab_size + 1
+        self._max_sequence_length = max_sequence_length
         self._model_dim = model_dim
         self._num_sampled = num_sampled
         self._use_in_batch_negatives = use_in_batch_negatives
@@ -158,7 +159,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             name="hstu",
         )
         self.last_token = LastNonPaddingToken(name="last_token")
-        # Learnable softmax temperature (init 0.05, clamped to [0.01, 0.2] in float32)
+        # Learnable softmax temperature (init 0.05, clamped to [0.03, 0.2] in float32)
         self._log_temp = self.add_weight(
             shape=(),
             initializer=keras.initializers.Constant(math.log(0.05)),
@@ -179,10 +180,30 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         self._hr_metric = HRAtK(k=10)
         self._cached_norm_table = None
 
+    def build(self, input_shape) -> None:
+        seq_shape = input_shape["input_ids"] if isinstance(input_shape, dict) else input_shape
+        if self.meta_encoder is not None and not self.meta_encoder.built:
+            self.meta_encoder.build(seq_shape)
+        if self.rating_embedding is not None and not self.rating_embedding.built:
+            self.rating_embedding.build(seq_shape)
+        if self.hour_embedding is not None and not self.hour_embedding.built:
+            self.hour_embedding.build(seq_shape)
+        if self.dow_embedding is not None and not self.dow_embedding.built:
+            self.dow_embedding.build(seq_shape)
+        if self.time_bias is not None and not self.time_bias.built:
+            self.time_bias.build(seq_shape)
+        if self.spatial_bias is not None and not self.spatial_bias.built:
+            self.spatial_bias.build(seq_shape)
+        if not self.hstu.built:
+            self.hstu.build(seq_shape)
+        super().build(input_shape)
+
     def cache_eval_table(self) -> None:
         """Precompute and cache L2-normalized full item embeddings for fast static eval."""
+        if not self.built:
+            self.build({"input_ids": (None, self._max_sequence_length)})
         self._cached_norm_table = to_replicated_tensor(
-            l2_normalize(self.full_embedding_table()), dtype="float32"
+            l2_normalize(self.full_embedding_table()), dtype=self.compute_dtype
         )
 
     def clear_eval_table(self) -> None:
@@ -216,7 +237,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         attention_bias = None
         if self.time_bias is not None:
             timestamps = keras.ops.cast(inputs["timestamps"], "int32")
-            attention_bias = self.time_bias(timestamps)
+            attention_bias = keras.ops.cast(self.time_bias(timestamps), "float32")
         if self.spatial_bias is not None:
             sp_bias = self.spatial_bias(input_ids)
             attention_bias = sp_bias if attention_bias is None else attention_bias + sp_bias
@@ -272,7 +293,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         norm_table = (
             self._cached_norm_table
             if self._cached_norm_table is not None
-            else l2_normalize(self.full_embedding_table())
+            else keras.ops.cast(l2_normalize(self.full_embedding_table()), self.compute_dtype)
         )
         return self.score_with_table(inputs, norm_table, user_emb=user_emb)
 

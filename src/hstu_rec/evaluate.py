@@ -9,6 +9,8 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
     import jax.numpy as jnp
     import keras
 
+    if not model.built:
+        model.build({"input_ids": (None, model._max_sequence_length)})
     emb = model.embedding_table.value
     n = int(emb.shape[0])
     policy_dtype = keras.mixed_precision.global_policy().compute_dtype
@@ -23,8 +25,8 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
         part = jnp.asarray(emb[s:e], dtype=jnp.float32)
         if model.meta_encoder is not None:
             part = jnp.asarray(model.meta_encoder.fused_chunk(s, e, part), dtype=jnp.float32)
-        norm = jnp.linalg.norm(part, axis=-1, keepdims=True)
-        chunks.append((part / jnp.maximum(norm, 1e-8)).astype(out_dtype))
+        norm = jnp.sqrt(jnp.sum(part * part, axis=-1, keepdims=True) + 1e-6)
+        chunks.append((part / norm).astype(out_dtype))
     return jnp.concatenate(chunks, axis=0)
 
 
@@ -73,6 +75,26 @@ def _evaluate_with_precomputed_table(
     }
 
 
+def _pad_dataset_to_batch_size(ds, batch_size: int):
+    """Pad any trailing partial batch to ``batch_size`` with ``sample_weight=0.0``."""
+    import tensorflow as tf
+
+    def _pad_batch(x, y):
+        b = tf.shape(y)[0]
+        pad = batch_size - b
+        w = tf.concat(
+            [tf.ones([b], dtype=tf.float32), tf.zeros([pad], dtype=tf.float32)], axis=0
+        )
+        x_pad = {
+            k: tf.pad(v, [[0, pad]] + [[0, 0]] * (len(v.shape) - 1))
+            for k, v in x.items()
+        }
+        y_pad = tf.pad(y, [[0, pad]])
+        return x_pad, y_pad, w
+
+    return ds.map(_pad_batch, num_parallel_calls=tf.data.AUTOTUNE)
+
+
 def evaluate(model, test_ds, steps: int | None = None) -> dict[str, float]:
     """Compute HR@10 and NDCG@10 over an entire test dataset (or ``steps`` batches).
 
@@ -82,18 +104,23 @@ def evaluate(model, test_ds, steps: int | None = None) -> dict[str, float]:
     """
     import keras
 
+    if hasattr(model, "_max_sequence_length") and not model.built:
+        model.build({"input_ids": (None, model._max_sequence_length)})
+
     vocab_size = getattr(model, "_vocab_size_with_pad", 0)
+    dist = keras.distribution.distribution()
     if (
         keras.backend.backend() == "jax"
-        and keras.distribution.distribution() is None
+        and dist is None
         and vocab_size > 500_000
     ):
         return _evaluate_with_precomputed_table(model, test_ds, steps=steps)
 
+    # Cache normalized table in compute_dtype for <=500k vocabs (including DataParallel)
     use_cache = (
         hasattr(model, "cache_eval_table")
-        and keras.distribution.distribution() is None
         and vocab_size <= 500_000
+        and not isinstance(dist, keras.distribution.ModelParallel)
     )
     if use_cache:
         model.cache_eval_table()
@@ -171,7 +198,7 @@ def main(
     semantic_ids = None
     if config.model.use_semantic_ids:
         from hstu_rec.preprocess.semantic_ids import load_or_build_semantic_ids, load_semantic_ids
-        semantic_ids = load_semantic_ids(Path(model_path).parent)
+        semantic_ids = load_semantic_ids(Path(model_path).parent, vocab_size=vocab_size)
         if semantic_ids is None:
             semantic_ids = load_or_build_semantic_ids(
                 data_dir=data_dir,
@@ -179,6 +206,7 @@ def main(
                 title_embeddings=title_embeddings,
                 num_levels=config.model.semantic_id_levels,
                 codebook_size=config.model.semantic_id_codebook_size,
+                vocab_size=vocab_size,
             )
 
     model = build_model(
@@ -203,25 +231,26 @@ def main(
         use_gated_fusion=config.model.use_gated_fusion,
     )
 
-    # Build weights by running a single dummy forward pass, then load checkpoint.
+    # Build weights in O(B*L) without materializing the full vocab table, then load checkpoint.
     dummy_bs = num_devices
     dummy = {"input_ids": np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)}
     if config.model.use_timestamps or config.model.use_periodic_time:
         dummy["timestamps"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
     if config.model.use_ratings:
         dummy["ratings"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
-    model(dummy, training=False)
+    model(dummy, training=True)
     model.load_weights(model_path)
 
     test_factory = make_data_factory(config, data_dir, "test")
-    if num_devices > 1:
-        test_factory.drop_remainder = True
     steps = (
         max(1, max_eval_users // test_factory.batch_size)
         if max_eval_users is not None
         else None
     )
     test_ds = test_factory.make()
+    if num_devices > 1:
+        # Pad final partial batch to batch_size with sample_weight=0.0 instead of dropping users.
+        test_ds = _pad_dataset_to_batch_size(test_ds, test_factory.batch_size)
     results = evaluate(model, test_ds, steps=steps)
 
     print(f"Test users evaluated : {results['n_users']}")

@@ -157,8 +157,9 @@ def _minibatch_kmeans(
         if len(dead) > 0:
             err = np.sum((xb - centroids[labels]) ** 2, axis=-1)
             worst = np.argsort(-err)[: len(dead)]
-            centroids[dead] = xb[worst]
-            counts[dead] = 1.0
+            n_reseed = min(len(dead), len(worst))
+            centroids[dead[:n_reseed]] = xb[worst[:n_reseed]]
+            counts[dead[:n_reseed]] = 1.0
 
     codes = _assign_chunks(X, centroids)
     return codes, centroids
@@ -238,11 +239,14 @@ def write_semantic_ids(data_dir: str | Path, codes: np.ndarray) -> Path:
     return out_path
 
 
-def load_semantic_ids(data_dir: str | Path) -> np.ndarray | None:
+def load_semantic_ids(data_dir: str | Path, vocab_size: int | None = None) -> np.ndarray | None:
     path = Path(data_dir) / "semantic_ids.npy"
     if not path.exists():
         return None
-    return np.load(path).astype(np.int32)
+    arr = np.load(path).astype(np.int32)
+    if vocab_size is not None and arr.shape[0] != vocab_size + 1:
+        return None
+    return arr
 
 
 def load_or_build_semantic_ids(
@@ -252,9 +256,10 @@ def load_or_build_semantic_ids(
     num_levels: int = 3,
     codebook_size: int = 256,
     geo_weight: float = 2.0,
+    vocab_size: int | None = None,
 ) -> np.ndarray:
     """Load cached ``semantic_ids.npy`` if shape matches, else build on-the-fly."""
-    cached = load_semantic_ids(data_dir)
+    cached = load_semantic_ids(data_dir, vocab_size=vocab_size)
     if (
         cached is not None
         and cached.ndim == 2

@@ -63,5 +63,24 @@ def test_write_and_load_semantic_ids_roundtrip(tmp_path):
     assert np.array_equal(loaded, codes)
 
     # load_or_build uses cached file without needing metadata
-    cached = load_or_build_semantic_ids(tmp_path, None, None, num_levels=3, codebook_size=8)
+    cached = load_or_build_semantic_ids(tmp_path, None, None, num_levels=3, codebook_size=8, vocab_size=2)
     assert np.array_equal(cached, codes)
+    # Mismatched vocab_size returns None from load_semantic_ids
+    assert load_semantic_ids(tmp_path, vocab_size=99) is None
+
+
+def test_build_geo_semantic_ids_codebook_larger_than_items():
+    rng = np.random.default_rng(3)
+    V = 10
+    meta = {
+        "latitudes": np.concatenate([[0.0], rng.uniform(40.5, 41.0, size=V)]).astype(np.float32),
+        "longitudes": np.concatenate([[0.0], rng.uniform(-74.2, -73.7, size=V)]).astype(np.float32),
+    }
+    titles = rng.standard_normal((V + 1, 16)).astype(np.float32)
+    codes, stats = build_geo_semantic_ids(
+        meta, titles, num_levels=2, codebook_size=64, n_iters=5, seed=0
+    )
+    assert codes.shape == (V + 1, 2)
+    assert np.all(codes[0] == 0)
+    assert int(codes[1:].min()) >= 1 and int(codes[1:].max()) <= 64
+    assert stats["num_items"] == V

@@ -79,6 +79,8 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
             ts  = sorted_df["timestamp"].tolist()
             rat = sorted_df["rating"].tolist() if has_ratings else [0] * len(seq)
 
+            if len(seq) < 3:
+                continue
             test_writer.write(
                 _make_eval_example(
                     _pad_left(seq[:-1], max_seq_len),
@@ -100,7 +102,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
             train_ts  = ts[:-2]
             train_rat = rat[:-2]
             if len(train_seq) >= 2:
-                for item_id in train_seq[1:]:
+                for item_id in train_seq[1:][-max_seq_len:]:
                     train_counts[item_id] += 1.0
                 train_writer.write(
                     _make_train_example(

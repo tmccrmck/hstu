@@ -82,13 +82,12 @@ class TFRecordDataFactory:
     compression_type: str = ""
 
     def make(self) -> "tf.data.Dataset":
-        import glob
         import tensorflow as tf  # lazy import
 
         files = tf.data.Dataset.list_files(self.path, shuffle=self.is_training)
         compression = self.compression_type or None
         if self.is_training:
-            n_files = max(1, len(glob.glob(self.path)))
+            n_files = max(1, len(tf.io.gfile.glob(self.path)))
             cycle_len = min(64, n_files)
             options = tf.data.Options()
             options.experimental_deterministic = False
