@@ -1,6 +1,6 @@
 {
-  "id": "trentmccormick/hstu-rec-gmaps-us-train-tpu-v5",
-  "title": "HSTU Rec GMaps US Train TPU v5",
+  "id": "trentmccormick/hstu-rec-gmaps-us-train-tpu-v6",
+  "title": "HSTU Rec GMaps US Train TPU v6",
   "code_file": "run_train_tpu.ipynb",
   "language": "python",
   "kernel_type": "notebook",
@@ -14,7 +14,7 @@
   "dataset_sources": [],
   "competition_sources": [],
   "kernel_sources": [
-    "trentmccormick/hstu-rec-gmaps-us-preprocess"
+    "trentmccormick/hstu-rec-gmaps-us-windows-data"
   ],
   "model_sources": []
 }

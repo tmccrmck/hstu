@@ -18,7 +18,7 @@ os.environ["JAX_COMPILATION_CACHE_DIR"] = "/tmp/jax_cache"
 REPO_URL = "https://github.com/tmccrmck/hstu.git"
 REPO_DIR = Path("/tmp/hstu")
 OUT_DIR = Path("/kaggle/working")
-CONFIG_PATH = "configs/gmaps_us.yaml"
+CONFIG_PATH = "configs/gmaps_us_windows.yaml"
 
 
 def run(cmd: list[str], cwd: Path | None = None, check: bool = True, env: dict | None = None) -> int:

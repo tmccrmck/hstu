@@ -26,10 +26,13 @@ REPO_DIR = Path("/tmp/hstu")
 OUT_DIR = Path("/kaggle/working")
 CONFIG_PATH = "configs/gmaps_ny_windows.yaml"
 
-# Updated before launch to inherit the winner of v11/v12/baseline
+# Inherit our winning NY v12_gated_sid configuration (0.0645 / 0.0347 at Ep 3)
 BASE_OVERRIDES: dict = {
-    "use_gated_fusion": False,
-    "use_semantic_ids": False,
+    "use_gated_fusion": True,
+    "use_semantic_ids": True,
+    "semantic_id_levels": 3,
+    "semantic_id_codebook_size": 256,
+    "semantic_id_aux_weight": 0.0,
 }
 
 VARIANTS = {
