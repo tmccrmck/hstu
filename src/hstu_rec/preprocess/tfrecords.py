@@ -163,6 +163,8 @@ def write_tfrecords_from_arrays(
     train_windows: int = 1,
     history_profile_len: int = 0,
     fixed_item_map: dict[str, int] | None = None,
+    shuffle_users: bool = True,
+    shuffle_seed: int = 42,
 ) -> None:
     """Memory-efficient NumPy-native TFRecord writer (scales to all 51 US states).
 
@@ -254,6 +256,12 @@ def write_tfrecords_from_arrays(
     boundaries = np.flatnonzero(np.diff(u_s)) + 1
     starts = np.concatenate(([0], boundaries))
     ends = np.concatenate((boundaries, [len(u_s)]))
+    if shuffle_users and len(starts) > 1:
+        # Shuffle users across all shards and val/test splits so multi-state datasets
+        # (ingested state-by-state AL->WY) mix all states uniformly in every batch and eval slice.
+        perm = np.random.default_rng(shuffle_seed).permutation(len(starts))
+        starts = starts[perm]
+        ends = ends[perm]
 
     writer_opts = tf.io.TFRecordOptions(compression_type=compression) if compression else None
     train_counts = np.zeros(vocab_size + 1, dtype=np.float64)

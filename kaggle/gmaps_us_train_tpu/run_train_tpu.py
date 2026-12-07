@@ -18,7 +18,7 @@ os.environ["JAX_COMPILATION_CACHE_DIR"] = "/tmp/jax_cache"
 REPO_URL = "https://github.com/tmccrmck/hstu.git"
 REPO_DIR = Path("/tmp/hstu")
 OUT_DIR = Path("/kaggle/working")
-CONFIG_PATH = "configs/gmaps_us_windows.yaml"
+CONFIG_PATH = "configs/gmaps_us.yaml"
 
 
 def run(cmd: list[str], cwd: Path | None = None, check: bool = True, env: dict | None = None) -> int:
@@ -106,12 +106,12 @@ def main() -> None:
         env=env,
     )
 
-    # Full-catalogue evaluation over 50,000 US test users (~2.88M POIs)
+    # Full-catalogue evaluation over 250,000 nationwide US test users (~2.88M POIs, +/-0.0005 SE) + slices
     weights_path = ckpt_dir / "model.weights.h5"
     run(
         [
             sys.executable, "-c",
-            f"from hstu_rec.evaluate import main; main('{tpu_cfg}', '{data_dir}', '{weights_path}', max_eval_users=50000)",
+            f"from hstu_rec.evaluate import main; main('{tpu_cfg}', '{data_dir}', '{weights_path}', max_eval_users=250000)",
         ],
         cwd=REPO_DIR,
         env=env,

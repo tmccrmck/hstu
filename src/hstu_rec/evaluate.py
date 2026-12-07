@@ -27,18 +27,28 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
             part = jnp.asarray(model.meta_encoder.fused_chunk(s, e, part), dtype=jnp.float32)
         norm = jnp.sqrt(jnp.sum(part * part, axis=-1, keepdims=True) + 1e-6)
         chunks.append((part / norm).astype(out_dtype))
-    return jnp.concatenate(chunks, axis=0)
+    table = jnp.concatenate(chunks, axis=0)
+    dist = keras.distribution.distribution()
+    if isinstance(dist, keras.distribution.ModelParallel) and dist.device_mesh is not None:
+        mesh = dist.device_mesh
+        if table.shape[-1] % mesh.shape[0] == 0:
+            layout = keras.distribution.TensorLayout(axes=(None, mesh.axis_names[0]), device_mesh=mesh)
+            table = keras.distribution.distribute_tensor(table, layout)
+    elif dist is not None and getattr(dist, "device_mesh", None) is not None:
+        layout = keras.distribution.TensorLayout(axes=(None, None), device_mesh=dist.device_mesh)
+        table = keras.distribution.distribute_tensor(table, layout)
+    return table
 
 
 def _evaluate_with_precomputed_table(
     model, test_ds, steps: int | None = None, k: int = 10, chunk_size: int = 262_144,
     item_buckets=None,
 ) -> dict:
-    """Single-device JAX eval (GPU, TPU, or CPU) with 0 GB MLIR capture.
+    """Fast JAX eval (single-device, DataParallel, and ModelParallel) with 0 GB MLIR capture.
 
-    Builds the normalized item table once, then scores batches with a jitted top-k step.
-    Also reports per-slice metrics by user history length and, when ``item_buckets`` is
-    given, by target-POI popularity (head / torso / tail).
+    Builds the normalized item table once (sharded under ModelParallel), then scores
+    batches with a jitted top-k step. Reports per-slice metrics by user history length
+    and, when ``item_buckets`` is given, by target-POI popularity (head / torso / tail).
     """
     import jax
     import jax.numpy as jnp
@@ -55,6 +65,12 @@ def _evaluate_with_precomputed_table(
     discounts = 1.0 / jnp.log2(jnp.arange(2, k + 2, dtype=jnp.float32))
     all_vars = list(model.trainable_variables) + list(model.non_trainable_variables)
     var_values = [v.value for v in all_vars]
+    dist = keras.distribution.distribution()
+
+    def _shard_batch_arr(arr):
+        if dist is None:
+            return arr
+        return keras.distribution.distribute_tensor(arr, dist.get_data_layout(arr.shape))
 
     @jax.jit
     def eval_step(inputs, targets, table, v_vals):
@@ -71,23 +87,39 @@ def _evaluate_with_precomputed_table(
     total_hr = 0.0
     total_ndcg = 0.0
     total_users = 0
-    for step_idx, (batch_x, batch_y) in enumerate(test_ds):
+    for step_idx, batch in enumerate(test_ds):
         if steps is not None and step_idx >= steps:
             break
+        if len(batch) == 3:
+            batch_x, batch_y, batch_w = batch
+            w_mask = np.asarray(batch_w, dtype=np.float32) > 0.0
+        else:
+            batch_x, batch_y = batch
+            w_mask = None
         x_np = {key: np.asarray(val) for key, val in batch_x.items()}
         y_np = np.asarray(batch_y, dtype=np.int32)
-        hits_d, gains_d = eval_step(x_np, y_np, norm_table, var_values)
+        x_dev = {key: _shard_batch_arr(val) for key, val in x_np.items()}
+        y_dev = _shard_batch_arr(y_np)
+        hits_d, gains_d = eval_step(x_dev, y_dev, norm_table, var_values)
         hits = np.asarray(hits_d, dtype=np.float64)
         gains = np.asarray(gains_d, dtype=np.float64)
+        if w_mask is not None:
+            hits = hits[w_mask]
+            gains = gains[w_mask]
+            input_ids_real = x_np["input_ids"][w_mask]
+            y_real = y_np[w_mask]
+        else:
+            input_ids_real = x_np["input_ids"]
+            y_real = y_np
         total_hr += float(hits.sum())
         total_ndcg += float(gains.sum())
-        total_users += int(y_np.shape[0])
+        total_users += int(y_real.shape[0])
 
-        lb = length_buckets(np.count_nonzero(x_np["input_ids"], axis=1))
+        lb = length_buckets(np.count_nonzero(input_ids_real, axis=1))
         for b_idx, b_name in len_names.items():
             acc.add(b_name, hits, gains, lb == b_idx)
         if buckets_np is not None:
-            pb = buckets_np[y_np]
+            pb = buckets_np[y_real]
             for b_idx, b_name in POPULARITY_NAMES.items():
                 acc.add(f"item {b_name}", hits, gains, pb == b_idx)
 
@@ -135,7 +167,7 @@ def evaluate(model, test_ds, steps: int | None = None, item_buckets=None) -> dic
 
     vocab_size = getattr(model, "_vocab_size_with_pad", 0)
     dist = keras.distribution.distribution()
-    if keras.backend.backend() == "jax" and dist is None:
+    if keras.backend.backend() == "jax":
         return _evaluate_with_precomputed_table(
             model, test_ds, steps=steps, item_buckets=item_buckets
         )

@@ -1,0 +1,17 @@
+{
+  "id": "trentmccormick/hstu-rec-gmaps-us-shuffled-data",
+  "title": "HSTU Rec GMaps US Shuffled Data",
+  "code_file": "run_us_shuffled_data.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "trentmccormick/hstu-rec-gmaps-us-preprocess"
+  ],
+  "model_sources": []
+}

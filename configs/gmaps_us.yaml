@@ -32,7 +32,7 @@ training:
   batch_size: 512
   eval_batch_size: 64
   train_steps: 50000
-  steps_per_eval: 100
+  steps_per_eval: 500       # 32,000 nationwide val users per epoch (5x sharper than 6,400)
   steps_per_loop: 5000
   model_dir: runs/gmaps_us
   num_sampled: 1024
