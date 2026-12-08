@@ -18,7 +18,9 @@ os.environ["JAX_COMPILATION_CACHE_DIR"] = "/tmp/jax_cache"
 REPO_URL = "https://github.com/tmccrmck/hstu.git"
 REPO_DIR = Path("/tmp/hstu")
 OUT_DIR = Path("/kaggle/working")
-CONFIG_PATH = "configs/gmaps_us.yaml"
+CONFIG_PATH = "configs/gmaps_us_geo_probe.yaml"
+MAX_EPOCHS = 2          # 2-epoch probe (~1h 15m) inside remaining 2h TPU quota; keeps 50k LR schedule
+RUN_TEST_EVAL = False   # Skip 32m 250k test eval for probe; compare val HR@10/NDCG@10 vs tpu-v7 Ep 1-2
 
 
 def run(cmd: list[str], cwd: Path | None = None, check: bool = True, env: dict | None = None) -> int:
@@ -100,38 +102,49 @@ def main() -> None:
     tpu_cfg.write_text(yaml.safe_dump(cfg))
 
     # Train across all 8 TPU v5e cores via Keras ModelParallel
+    print(
+        "Baseline tpu-v7 reference (geo_loss_weight=0.0): "
+        "Ep 1 val_hr=0.0487 val_ndcg=0.0233 | Ep 2 val_hr=0.0548 val_ndcg=0.0265",
+        flush=True,
+    )
     run(
-        [sys.executable, "-c", f"from hstu_rec.train import main; main('{tpu_cfg}', '{data_dir}')"],
+        [
+            sys.executable, "-c",
+            f"from hstu_rec.train import main; main('{tpu_cfg}', '{data_dir}', max_epochs={MAX_EPOCHS!r})",
+        ],
         cwd=REPO_DIR,
         env=env,
     )
 
-    # Full-catalogue evaluation over 250,000 nationwide US test users (~2.88M POIs, +/-0.0005 SE) + slices
     weights_path = ckpt_dir / "model.weights.h5"
-    run(
-        [
-            sys.executable, "-c",
-            f"from hstu_rec.evaluate import main; main('{tpu_cfg}', '{data_dir}', '{weights_path}', max_eval_users=250000)",
-        ],
-        cwd=REPO_DIR,
-        env=env,
-    )
+    if RUN_TEST_EVAL:
+        # Full-catalogue evaluation over 250,000 nationwide US test users (~2.88M POIs, +/-0.0005 SE) + slices
+        run(
+            [
+                sys.executable, "-c",
+                f"from hstu_rec.evaluate import main; main('{tpu_cfg}', '{data_dir}', '{weights_path}', max_eval_users=250000)",
+            ],
+            cwd=REPO_DIR,
+            env=env,
+        )
 
-    # Sample nationwide recommendations (check=False so optional inference never fails the run)
-    run(
-        [
-            sys.executable, "-c",
-            "import pandas as pd; from hstu_rec.recommend import main; "
-            f"tdf = pd.read_parquet('{data_dir}/item_titles.parquet'); "
-            "sample = tdf[tdf['title'].str.contains('Coffee|Pizza|Mexican', case=False, na=False)].head(3); "
-            "print('Input history:'); "
-            "[print('  -', r.title) for r in sample.itertuples()]; "
-            f"main('{tpu_cfg}', '{data_dir}', '{weights_path}', ','.join(sample['parent_asin']), top_k=10)",
-        ],
-        cwd=REPO_DIR,
-        check=False,
-        env=env,
-    )
+        # Sample nationwide recommendations (check=False so optional inference never fails the run)
+        run(
+            [
+                sys.executable, "-c",
+                "import pandas as pd; from hstu_rec.recommend import main; "
+                f"tdf = pd.read_parquet('{data_dir}/item_titles.parquet'); "
+                "sample = tdf[tdf['title'].str.contains('Coffee|Pizza|Mexican', case=False, na=False)].head(3); "
+                "print('Input history:'); "
+                "[print('  -', r.title) for r in sample.itertuples()]; "
+                f"main('{tpu_cfg}', '{data_dir}', '{weights_path}', ','.join(sample['parent_asin']), top_k=10)",
+            ],
+            cwd=REPO_DIR,
+            check=False,
+            env=env,
+        )
+    else:
+        print("Skipping 250k test eval (RUN_TEST_EVAL=False for 2-epoch probe).", flush=True)
     print(f"Final checkpoint persisted at: {weights_path}", flush=True)
 
 

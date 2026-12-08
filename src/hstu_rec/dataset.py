@@ -56,6 +56,7 @@ class TrainingConfig:
     num_sampled: int = 10000
     use_in_batch_negatives: bool = False
     num_geo_negatives: int = 0
+    geo_loss_weight: float = 0.0
     mixed_precision: str | None = None
     steps_per_execution: int = 1
     eval_batch_size: int | None = None

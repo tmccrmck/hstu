@@ -400,3 +400,81 @@ def test_geo_negatives_apply_log_q_correction():
     # Without log_q_geo, 4 equal-logit negatives would increase loss by ~log(15/11) ≈ 0.31;
     # with log_q_geo = log(2500), each geo neg contributes only 1/2500 as much (< 0.005).
     assert abs(loss_with_geo - loss_no_geo) < 0.01
+
+
+@pytest.mark.slow
+def test_decoupled_geo_loss_weight_active_and_unbiased():
+    """geo_loss_weight > 0 adds an uncrushed pure-cosine local loss without biasing item_bias."""
+    import math
+    import jax
+    import numpy as np
+    from hstu_rec.losses import sampled_softmax_loss
+
+    vocab_size = 10_001
+    emb_table = np.ones((vocab_size, 8), dtype=np.float32)
+    user_emb = np.ones((2, 8), dtype=np.float32) / np.sqrt(8.0)
+    targets = np.array([1, 2], dtype=np.int32)
+    anchors = np.array([3, 4], dtype=np.int32)
+    geo_neighbors = np.tile(np.array([5, 6, 7, 8], dtype=np.int32), (vocab_size, 1))
+
+    loss_no_geo = float(np.asarray(sampled_softmax_loss(
+        emb_table=emb_table,
+        user_emb=user_emb,
+        targets=targets,
+        num_sampled=10,
+        seed=0,
+        temperature=1.0,
+        anchor_ids=anchors,
+    )))
+    w = 0.25
+    loss_decoupled = float(np.asarray(sampled_softmax_loss(
+        emb_table=emb_table,
+        user_emb=user_emb,
+        targets=targets,
+        num_sampled=10,
+        seed=0,
+        temperature=1.0,
+        anchor_ids=anchors,
+        geo_neighbors=geo_neighbors,
+        num_geo_negatives=4,
+        geo_loss_weight=w,
+    )))
+    # All cosines equal -> local CE = log(1 + 4) = log(5), weighted by w
+    expected_delta = w * math.log(5.0)
+    assert abs((loss_decoupled - loss_no_geo) - expected_delta) < 1e-4
+
+    # Verify item_bias and temperature gradients are identical with/without decoupled local loss
+    def _loss_for_bias_temp(item_bias, temp, weight):
+        return sampled_softmax_loss(
+            emb_table=emb_table,
+            user_emb=user_emb,
+            targets=targets,
+            num_sampled=10,
+            seed=0,
+            temperature=temp,
+            anchor_ids=anchors,
+            geo_neighbors=geo_neighbors,
+            num_geo_negatives=4,
+            geo_loss_weight=weight,
+            item_bias=item_bias,
+        )
+
+    item_bias0 = np.zeros((vocab_size,), dtype=np.float32)
+    g_bias_0, g_temp_0 = jax.grad(
+        lambda b, t: sampled_softmax_loss(
+            emb_table=emb_table,
+            user_emb=user_emb,
+            targets=targets,
+            num_sampled=10,
+            seed=0,
+            temperature=t,
+            anchor_ids=anchors,
+            item_bias=b,
+        ),
+        argnums=(0, 1),
+    )(item_bias0, np.float32(0.05))
+    g_bias_w, g_temp_w = jax.grad(
+        lambda b, t: _loss_for_bias_temp(b, t, w), argnums=(0, 1)
+    )(item_bias0, np.float32(0.05))
+    np.testing.assert_allclose(np.asarray(g_bias_w), np.asarray(g_bias_0), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(g_temp_w), np.asarray(g_temp_0), atol=1e-6)

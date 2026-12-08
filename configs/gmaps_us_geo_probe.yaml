@@ -1,0 +1,44 @@
+dataset:
+  name: gmaps_us_geo_probe
+  format: google_maps
+  states: ["ALL"]          # All 50 US states + District of Columbia (51 total)
+  min_interactions: 10
+  num_train_shards: 64
+  max_geo_cells: 65536
+  tfrecord_compression: GZIP
+
+model:
+  vocab_size: null
+  max_sequence_length: 50
+  model_dim: 256
+  num_heads: 8
+  num_layers: 4
+  dropout: 0.2
+  learning_rate: 0.0015
+  use_timestamps: true
+  use_periodic_time: true
+  use_spatial_bias: true
+  use_candidate_distance_bias: true
+  use_item_metadata: true
+  use_ratings: true
+  use_title_embeddings: true
+  use_gated_fusion: true
+  use_semantic_ids: true
+  semantic_id_levels: 3
+  semantic_id_codebook_size: 256
+  semantic_id_aux_weight: 0.0
+
+training:
+  batch_size: 512
+  eval_batch_size: 64
+  train_steps: 50000        # Keep full 50k LR schedule (warmup=2500) identical to tpu-v7; stop via max_epochs=2
+  steps_per_eval: 500       # 32,000 nationwide val users per epoch (matches tpu-v7)
+  steps_per_loop: 5000
+  model_dir: runs/gmaps_us_geo_probe
+  num_sampled: 1024
+  use_in_batch_negatives: true
+  num_geo_negatives: 4
+  geo_loss_weight: 0.25     # Decoupled pure-cosine local contrastive loss (unbiased cand_dist_bias/item_bias)
+  mixed_precision: mixed_bfloat16
+  steps_per_execution: 50
+  shard_embeddings: true

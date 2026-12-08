@@ -54,7 +54,11 @@ def setup_distribution(config) -> int:
     return num_devices
 
 
-def main(config_path: str | None = None, data_dir: str | None = None) -> None:
+def main(
+    config_path: str | None = None,
+    data_dir: str | None = None,
+    max_epochs: int | None = None,
+) -> None:
     """CLI entry point for training."""
     if config_path is None or data_dir is None:
         parser = argparse.ArgumentParser(description="Train HSTU recommender")
@@ -139,6 +143,7 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
         use_periodic_time=config.model.use_periodic_time,
         use_candidate_distance_bias=config.model.use_candidate_distance_bias,
         num_geo_negatives=config.training.num_geo_negatives,
+        geo_loss_weight=config.training.geo_loss_weight,
         steps_per_execution=config.training.steps_per_execution,
         semantic_ids=sid_arr if config.model.use_semantic_ids else None,
         semantic_codebook_size=config.model.semantic_id_codebook_size,
@@ -158,11 +163,14 @@ def main(config_path: str | None = None, data_dir: str | None = None) -> None:
     os.makedirs(config.training.model_dir, exist_ok=True)
     weights_path = os.path.join(config.training.model_dir, "model.weights.h5")
 
+    total_epochs = max(1, config.training.train_steps // config.training.steps_per_loop)
+    epochs = min(total_epochs, max_epochs) if max_epochs is not None else total_epochs
+
     model.fit(
         train_ds,
         validation_data=val_ds,
         steps_per_epoch=config.training.steps_per_loop,
-        epochs=max(1, config.training.train_steps // config.training.steps_per_loop),
+        epochs=epochs,
         validation_steps=config.training.steps_per_eval,
         callbacks=[
             keras.callbacks.ModelCheckpoint(

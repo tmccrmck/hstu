@@ -26,6 +26,7 @@ def sampled_softmax_loss(
     cand_dist_bias=None,
     geo_neighbors=None,
     num_geo_negatives: int = 0,
+    geo_loss_weight: float = 0.0,
     item_bias=None,
 ):
     """Sampled softmax loss with L2-normalised cosine similarity.
@@ -122,7 +123,14 @@ def sampled_softmax_loss(
     neg_logits = keras.ops.where(accidental_hits, -1e9, neg_logits)
     logit_parts = [true_logits, neg_logits]
 
-    # Hard geo-local negatives: sample G nearby POIs per position from KD-tree
+    # Hard geo-local negatives: sample G nearby POIs per position from KD-tree.
+    # Two modes:
+    #   - geo_loss_weight > 0 (recommended at large vocab): decoupled pure-cosine local
+    #     contrastive loss against [true_target, G nearby POIs] with stop_gradient on temp
+    #     and NO cand_dist_bias / item_bias gradients, so local hard negatives provide full
+    #     representation-learning signal without distorting distance/popularity calibration.
+    #   - geo_loss_weight == 0 (legacy): append to global logits with -log((V-1)/k_pool).
+    local_geo_loss = None
     if geo_neighbors is not None and num_geo_negatives > 0 and flat_anchors is not None:
         k_pool = keras.ops.shape(geo_neighbors)[1]
         col_idx = keras.random.randint(
@@ -131,30 +139,45 @@ def sampled_softmax_loss(
         anchor_nbrs = keras.ops.take(geo_neighbors, flat_anchors, axis=0)  # (N, k_pool)
         geo_neg_ids = keras.ops.take_along_axis(anchor_nbrs, col_idx, axis=1)  # (N, G)
         geo_neg_emb = l2_normalize(_lookup(geo_neg_ids))  # (N, G, D)
-        geo_neg_logits = (
-            keras.ops.sum(keras.ops.expand_dims(flat_user, axis=1) * geo_neg_emb, axis=-1)
-            / temp
-        )
-        if item_bias is not None:
-            geo_neg_logits = geo_neg_logits + keras.ops.take(item_bias, geo_neg_ids, axis=0)
-        if cand_dist_bias is not None:
-            geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
-                flat_anchors, geo_neg_ids, cpts=cpts, cv=cv, user_tables=user_tables, seq_ids=seq_ids
-            )
-        # Log-Q importance-sampling correction relative to uniform prior 1/(V-1):
-        # each geo draw has q_geo = 1/k_pool, so subtract log((V-1) / k_pool)
-        # to avoid biasing nearby POIs downward at full-catalogue eval time.
-        num_real = keras.ops.cast(vocab_size - 1, "float32")
-        k_pool_f = keras.ops.cast(keras.ops.maximum(k_pool, 1), "float32")
-        log_q_geo = keras.ops.log(keras.ops.maximum(num_real / k_pool_f, 1.0))
-        geo_neg_logits = geo_neg_logits - log_q_geo
-
         geo_invalid = keras.ops.logical_or(
             keras.ops.equal(geo_neg_ids, 0),
             keras.ops.equal(geo_neg_ids, keras.ops.expand_dims(flat_targets, axis=1)),
         )
-        geo_neg_logits = keras.ops.where(geo_invalid, -1e9, geo_neg_logits)
-        logit_parts.append(geo_neg_logits)
+        if geo_loss_weight > 0.0:
+            local_temp = keras.ops.stop_gradient(temp)
+            local_true = (
+                keras.ops.sum(flat_user * true_emb, axis=-1, keepdims=True) / local_temp
+            )
+            geo_cos_logits = (
+                keras.ops.sum(keras.ops.expand_dims(flat_user, axis=1) * geo_neg_emb, axis=-1)
+                / local_temp
+            )
+            geo_cos_logits = keras.ops.where(geo_invalid, -1e9, geo_cos_logits)
+            local_logits = keras.ops.concatenate([local_true, geo_cos_logits], axis=1)
+            local_labels = keras.ops.zeros((n_pos,), dtype="int32")
+            local_geo_loss = keras.losses.sparse_categorical_crossentropy(
+                local_labels, local_logits, from_logits=True
+            )
+        else:
+            geo_neg_logits = (
+                keras.ops.sum(keras.ops.expand_dims(flat_user, axis=1) * geo_neg_emb, axis=-1)
+                / temp
+            )
+            if item_bias is not None:
+                geo_neg_logits = geo_neg_logits + keras.ops.take(item_bias, geo_neg_ids, axis=0)
+            if cand_dist_bias is not None:
+                geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
+                    flat_anchors, geo_neg_ids, cpts=cpts, cv=cv, user_tables=user_tables, seq_ids=seq_ids
+                )
+            # Log-Q importance-sampling correction relative to uniform prior 1/(V-1):
+            # each geo draw has q_geo = 1/k_pool, so subtract log((V-1) / k_pool)
+            # to avoid biasing nearby POIs downward at full-catalogue eval time.
+            num_real = keras.ops.cast(vocab_size - 1, "float32")
+            k_pool_f = keras.ops.cast(keras.ops.maximum(k_pool, 1), "float32")
+            log_q_geo = keras.ops.log(keras.ops.maximum(num_real / k_pool_f, 1.0))
+            geo_neg_logits = geo_neg_logits - log_q_geo
+            geo_neg_logits = keras.ops.where(geo_invalid, -1e9, geo_neg_logits)
+            logit_parts.append(geo_neg_logits)
 
     all_logits = keras.ops.concatenate(logit_parts, axis=1)
     labels = keras.ops.zeros((n_pos,), dtype="int32")
@@ -163,6 +186,10 @@ def sampled_softmax_loss(
         labels, all_logits, from_logits=True
     )
     valid_mask = keras.ops.cast(keras.ops.not_equal(flat_targets, 0), per_pos_loss.dtype)
-    return keras.ops.sum(per_pos_loss * valid_mask) / keras.ops.maximum(
-        keras.ops.sum(valid_mask), 1.0
-    )
+    denom = keras.ops.maximum(keras.ops.sum(valid_mask), 1.0)
+    total_loss = keras.ops.sum(per_pos_loss * valid_mask) / denom
+    if local_geo_loss is not None:
+        total_loss = total_loss + float(geo_loss_weight) * (
+            keras.ops.sum(local_geo_loss * valid_mask) / denom
+        )
+    return total_loss

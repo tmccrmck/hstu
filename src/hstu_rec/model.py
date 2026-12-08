@@ -44,6 +44,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         use_periodic_time: bool = False,
         use_candidate_distance_bias: bool = False,
         num_geo_negatives: int = 0,
+        geo_loss_weight: float = 0.0,
         semantic_ids=None,
         semantic_codebook_size: int = 256,
         semantic_id_aux_weight: float = 0.0,
@@ -60,6 +61,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         self._num_sampled = num_sampled
         self._use_in_batch_negatives = use_in_batch_negatives
         self._num_geo_negatives = num_geo_negatives
+        self._geo_loss_weight = float(geo_loss_weight)
         self._semantic_id_aux_weight = float(semantic_id_aux_weight)
 
         self._probs_tensor = (
@@ -359,6 +361,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 cand_dist_bias=self.cand_dist_bias,
                 geo_neighbors=self._geo_neighbors_tensor,
                 num_geo_negatives=self._num_geo_negatives,
+                geo_loss_weight=self._geo_loss_weight,
                 item_bias=self.item_bias,
             )
             if self.sem_heads is not None and self.meta_encoder is not None:
@@ -417,6 +420,7 @@ def build_model(
     use_periodic_time: bool = False,
     use_candidate_distance_bias: bool = False,
     num_geo_negatives: int = 0,
+    geo_loss_weight: float = 0.0,
     steps_per_execution: int = 1,
     semantic_ids=None,
     semantic_codebook_size: int = 256,
@@ -458,6 +462,7 @@ def build_model(
         use_periodic_time=use_periodic_time,
         use_candidate_distance_bias=use_candidate_distance_bias,
         num_geo_negatives=num_geo_negatives,
+        geo_loss_weight=geo_loss_weight,
         semantic_ids=semantic_ids,
         semantic_codebook_size=semantic_codebook_size,
         semantic_id_aux_weight=semantic_id_aux_weight,
