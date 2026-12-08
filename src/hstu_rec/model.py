@@ -2,24 +2,32 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 
 import keras
 import numpy as np
 
-from hstu_rec.layers import (
-    CandidateDistanceBias,
+from hstu_rec.encoders import (
+    HistoryProfileEncoder,
     ItemMetadataEncoder,
     LastNonPaddingToken,
-    HistoryProfileEncoder,
+)
+from hstu_rec.layers import (
     RelativeBucketedTimeAndPositionBasedBias,
-    RelativeSpatialDistanceBias,
     TimestampHSTU,
+)
+from hstu_rec.losses import l2_normalize, sampled_softmax_loss
+from hstu_rec.metrics import HRAtK, NDCGAtK
+from hstu_rec.spatial import (
+    CandidateDistanceBias,
+    RelativeSpatialDistanceBias,
+)
+from hstu_rec.static_tables import (
     _TrainableOnlySerializationMixin,
     add_static_table,
     to_replicated_tensor,
 )
-from hstu_rec.losses import l2_normalize, sampled_softmax_loss
-from hstu_rec.metrics import HRAtK, NDCGAtK
 
 
 class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
@@ -474,4 +482,103 @@ def build_model(
         optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2),
         steps_per_execution=steps_per_execution,
     )
+    return model
+
+
+def build_model_from_config(
+    config,
+    data_dir: str | Path,
+    *,
+    for_eval: bool = False,
+    weights_path: str | Path | None = None,
+) -> HSTURecommender:
+    """Load data side-tables and build an :class:`HSTURecommender` from a parsed :class:`Config`.
+
+    Centralizes metadata, MiniLM title embeddings, Semantic IDs, and optional checkpoint
+    loading so ``train.py``, ``evaluate.py``, and ``recommend.py`` never drift on model flags.
+    """
+    data = Path(data_dir)
+    vocab_size_path = data / "vocab_size.txt"
+    if not vocab_size_path.exists():
+        raise FileNotFoundError(
+            f"vocab_size.txt not found in {data_dir}. Run preprocess first."
+        )
+    vocab_size = int(vocab_size_path.read_text().strip())
+
+    item_probs = None
+    if not for_eval and config.training.use_in_batch_negatives:
+        probs_path = data / "item_probs.npy"
+        if probs_path.exists():
+            item_probs = np.load(probs_path)
+        else:
+            print(
+                f"WARNING: use_in_batch_negatives=True but {probs_path} not found; "
+                "log-Q popularity correction disabled."
+            )
+
+    item_metadata = None
+    if config.model.use_item_metadata:
+        from hstu_rec.preprocess.metadata import load_item_metadata
+        item_metadata = load_item_metadata(data_dir)
+
+    title_embeddings = None
+    if config.model.use_title_embeddings:
+        from hstu_rec.preprocess.metadata import load_title_embeddings
+        title_embeddings = load_title_embeddings(data_dir, as_float16=True)
+
+    sid_arr = None
+    if config.model.use_semantic_ids or config.model.history_profile == "sid":
+        from hstu_rec.preprocess.semantic_ids import (
+            load_or_build_semantic_ids,
+            load_semantic_ids,
+            write_semantic_ids,
+        )
+        if weights_path is not None:
+            sid_arr = load_semantic_ids(Path(weights_path).parent, vocab_size=vocab_size)
+        if sid_arr is None:
+            sid_arr = load_or_build_semantic_ids(
+                data_dir=data_dir,
+                item_metadata=item_metadata,
+                title_embeddings=title_embeddings,
+                num_levels=config.model.semantic_id_levels,
+                codebook_size=config.model.semantic_id_codebook_size,
+                vocab_size=vocab_size,
+            )
+        if not for_eval:
+            os.makedirs(config.training.model_dir, exist_ok=True)
+            write_semantic_ids(config.training.model_dir, sid_arr)
+
+    model = build_model(
+        vocab_size=vocab_size,
+        max_sequence_length=config.model.max_sequence_length,
+        model_dim=config.model.model_dim,
+        num_heads=config.model.num_heads,
+        num_layers=config.model.num_layers,
+        dropout=0.0 if for_eval else config.model.dropout,
+        learning_rate=config.model.learning_rate,
+        num_sampled=config.training.num_sampled,
+        use_timestamps=config.model.use_timestamps,
+        train_steps=None if for_eval else config.training.train_steps,
+        use_in_batch_negatives=False if for_eval else config.training.use_in_batch_negatives,
+        item_probs=item_probs,
+        item_metadata=item_metadata,
+        use_ratings=config.model.use_ratings,
+        title_embeddings=title_embeddings,
+        use_spatial_bias=config.model.use_spatial_bias,
+        use_periodic_time=config.model.use_periodic_time,
+        use_candidate_distance_bias=config.model.use_candidate_distance_bias,
+        num_geo_negatives=0 if for_eval else config.training.num_geo_negatives,
+        geo_loss_weight=0.0 if for_eval else config.training.geo_loss_weight,
+        steps_per_execution=1 if for_eval else config.training.steps_per_execution,
+        semantic_ids=sid_arr if config.model.use_semantic_ids else None,
+        semantic_codebook_size=config.model.semantic_id_codebook_size,
+        semantic_id_aux_weight=config.model.semantic_id_aux_weight,
+        use_gated_fusion=config.model.use_gated_fusion,
+        history_profile=config.model.history_profile,
+        profile_semantic_ids=sid_arr if config.model.history_profile == "sid" else None,
+    )
+
+    if weights_path is not None:
+        model.ensure_built()
+        model.load_weights(weights_path)
     return model

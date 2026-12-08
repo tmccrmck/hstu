@@ -76,16 +76,14 @@ def main(
         top_k = args.top_k
 
     import keras
-    import numpy as np
     import pandas as pd
     from hstu_rec.dataset import load_config
-    from hstu_rec.train import build_model
+    from hstu_rec.model import build_model_from_config
 
     config = load_config(config_path)
     if config.training.mixed_precision:
         keras.mixed_precision.set_global_policy(config.training.mixed_precision)
     data = Path(data_dir)
-    vocab_size = int((data / "vocab_size.txt").read_text().strip())
 
     item_df = pd.read_parquet(data / "item_map.parquet")
     asin_to_id = dict(zip(item_df["parent_asin"], item_df["item_id"]))
@@ -102,63 +100,7 @@ def main(
     if not history_ids:
         raise ValueError(f"None of the provided ASINs were found in {data / 'item_map.parquet'}")
 
-    item_metadata = None
-    if config.model.use_item_metadata:
-        from hstu_rec.preprocess.metadata import load_item_metadata
-        item_metadata = load_item_metadata(data_dir)
-
-    title_embeddings = None
-    if config.model.use_title_embeddings:
-        from hstu_rec.preprocess.metadata import load_title_embeddings
-        title_embeddings = load_title_embeddings(data_dir, as_float16=True)
-
-    sid_arr = None
-    if config.model.use_semantic_ids or config.model.history_profile == "sid":
-        from hstu_rec.preprocess.semantic_ids import load_or_build_semantic_ids, load_semantic_ids
-        sid_arr = load_semantic_ids(Path(model_path).parent, vocab_size=vocab_size)
-        if sid_arr is None:
-            sid_arr = load_or_build_semantic_ids(
-                data_dir=data_dir,
-                item_metadata=item_metadata,
-                title_embeddings=title_embeddings,
-                num_levels=config.model.semantic_id_levels,
-                codebook_size=config.model.semantic_id_codebook_size,
-                vocab_size=vocab_size,
-            )
-
-    model = build_model(
-        vocab_size=vocab_size,
-        max_sequence_length=config.model.max_sequence_length,
-        model_dim=config.model.model_dim,
-        num_heads=config.model.num_heads,
-        num_layers=config.model.num_layers,
-        dropout=0.0,
-        learning_rate=config.model.learning_rate,
-        num_sampled=config.training.num_sampled,
-        use_timestamps=config.model.use_timestamps,
-        item_metadata=item_metadata,
-        use_ratings=config.model.use_ratings,
-        title_embeddings=title_embeddings,
-        use_spatial_bias=config.model.use_spatial_bias,
-        use_periodic_time=config.model.use_periodic_time,
-        use_candidate_distance_bias=config.model.use_candidate_distance_bias,
-        semantic_ids=sid_arr if config.model.use_semantic_ids else None,
-        semantic_codebook_size=config.model.semantic_id_codebook_size,
-        semantic_id_aux_weight=config.model.semantic_id_aux_weight,
-        use_gated_fusion=config.model.use_gated_fusion,
-        history_profile=config.model.history_profile,
-        profile_semantic_ids=sid_arr if config.model.history_profile == "sid" else None,
-    )
-
-    dummy = {"input_ids": np.zeros((1, config.model.max_sequence_length), dtype=np.int32)}
-    if config.model.use_timestamps or config.model.use_periodic_time:
-        dummy["timestamps"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
-    if config.model.use_ratings:
-        dummy["ratings"] = np.zeros((1, config.model.max_sequence_length), dtype=np.int32)
-    if config.model.history_profile not in (None, "none"):
-        dummy["old_ids"] = np.zeros((1, max(1, config.dataset.history_profile_len)), dtype=np.int32)
-    model(dummy, training=True)
-    model.load_weights(model_path)
+    model = build_model_from_config(config, data_dir, for_eval=True, weights_path=model_path)
 
     recs = recommend_ids(
         model,

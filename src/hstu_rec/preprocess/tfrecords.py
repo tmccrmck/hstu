@@ -87,6 +87,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     (out / "vocab_size.txt").write_text(str(vocab_size))
 
     train_counts = np.zeros(vocab_size + 1, dtype=np.float64)
+    n_train_examples = 0
 
     train_writer = tf.io.TFRecordWriter(str(out / "train.tfrecord"))
     val_writer = tf.io.TFRecordWriter(str(out / "val.tfrecord"))
@@ -133,6 +134,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
                         _pad_left(train_seq[1:],  max_seq_len),
                     ).SerializeToString()
                 )
+                n_train_examples += 1
     finally:
         train_writer.close()
         val_writer.close()
@@ -145,7 +147,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     item_probs[1:] = (smoothed / smoothed.sum()).astype(np.float32)
     np.save(out / "item_probs.npy", item_probs)
     print(
-        f"Wrote {n_train_examples:,} training examples (train_windows={train_windows}) "
+        f"Wrote {n_train_examples:,} training examples "
         f"covering {int(train_counts.sum()):,} target interactions"
     )
 
@@ -266,6 +268,7 @@ def write_tfrecords_from_arrays(
     writer_opts = tf.io.TFRecordOptions(compression_type=compression) if compression else None
     train_counts = np.zeros(vocab_size + 1, dtype=np.float64)
     n_train_examples = 0
+    n_train_examples = 0
     if num_train_shards <= 1:
         train_writers = [tf.io.TFRecordWriter(str(out / "train.tfrecord"), options=writer_opts)]
     else:
@@ -332,6 +335,6 @@ def write_tfrecords_from_arrays(
     item_probs[1:] = (smoothed / smoothed.sum()).astype(np.float32)
     np.save(out / "item_probs.npy", item_probs)
     print(
-        f"Wrote {n_train_examples:,} training examples (train_windows={train_windows}) "
+        f"Wrote {n_train_examples:,} training examples "
         f"covering {int(train_counts.sum()):,} target interactions"
     )

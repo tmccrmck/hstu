@@ -227,7 +227,8 @@ def main(
     import keras
     import numpy as np
     from hstu_rec.dataset import load_config, make_data_factory
-    from hstu_rec.train import build_model, setup_distribution
+    from hstu_rec.model import build_model_from_config
+    from hstu_rec.train import setup_distribution
 
     config = load_config(config_path)
     if config.training.mixed_precision:
@@ -235,73 +236,7 @@ def main(
     # Only shard across devices when the catalogue needs it (ModelParallel). Otherwise evaluate
     # on one device: exact (no padding), and reports per-slice metrics.
     num_devices = setup_distribution(config) if config.training.shard_embeddings else 1
-
-    vocab_size_path = Path(data_dir) / "vocab_size.txt"
-    if not vocab_size_path.exists():
-        raise FileNotFoundError(
-            f"vocab_size.txt not found in {data_dir}. Run preprocess first."
-        )
-    vocab_size = int(vocab_size_path.read_text().strip())
-
-    item_metadata = None
-    if config.model.use_item_metadata:
-        from hstu_rec.preprocess.metadata import load_item_metadata
-        item_metadata = load_item_metadata(data_dir)
-
-    title_embeddings = None
-    if config.model.use_title_embeddings:
-        from hstu_rec.preprocess.metadata import load_title_embeddings
-        title_embeddings = load_title_embeddings(data_dir, as_float16=True)
-
-    sid_arr = None
-    if config.model.use_semantic_ids or config.model.history_profile == "sid":
-        from hstu_rec.preprocess.semantic_ids import load_or_build_semantic_ids, load_semantic_ids
-        sid_arr = load_semantic_ids(Path(model_path).parent, vocab_size=vocab_size)
-        if sid_arr is None:
-            sid_arr = load_or_build_semantic_ids(
-                data_dir=data_dir,
-                item_metadata=item_metadata,
-                title_embeddings=title_embeddings,
-                num_levels=config.model.semantic_id_levels,
-                codebook_size=config.model.semantic_id_codebook_size,
-                vocab_size=vocab_size,
-            )
-
-    model = build_model(
-        vocab_size=vocab_size,
-        max_sequence_length=config.model.max_sequence_length,
-        model_dim=config.model.model_dim,
-        num_heads=config.model.num_heads,
-        num_layers=config.model.num_layers,
-        dropout=0.0,  # no dropout at eval time
-        learning_rate=config.model.learning_rate,
-        num_sampled=config.training.num_sampled,
-        use_timestamps=config.model.use_timestamps,
-        item_metadata=item_metadata,
-        use_ratings=config.model.use_ratings,
-        title_embeddings=title_embeddings,
-        use_spatial_bias=config.model.use_spatial_bias,
-        use_periodic_time=config.model.use_periodic_time,
-        use_candidate_distance_bias=config.model.use_candidate_distance_bias,
-        semantic_ids=sid_arr if config.model.use_semantic_ids else None,
-        semantic_codebook_size=config.model.semantic_id_codebook_size,
-        semantic_id_aux_weight=config.model.semantic_id_aux_weight,
-        use_gated_fusion=config.model.use_gated_fusion,
-        history_profile=config.model.history_profile,
-        profile_semantic_ids=sid_arr if config.model.history_profile == "sid" else None,
-    )
-
-    # Build weights in O(B*L) without materializing the full vocab table, then load checkpoint.
-    dummy_bs = num_devices
-    dummy = {"input_ids": np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)}
-    if config.model.use_timestamps or config.model.use_periodic_time:
-        dummy["timestamps"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
-    if config.model.use_ratings:
-        dummy["ratings"] = np.zeros((dummy_bs, config.model.max_sequence_length), dtype=np.int32)
-    if config.model.history_profile not in (None, "none"):
-        dummy["old_ids"] = np.zeros((dummy_bs, max(1, config.dataset.history_profile_len)), dtype=np.int32)
-    model(dummy, training=True)
-    model.load_weights(model_path)
+    model = build_model_from_config(config, data_dir, for_eval=True, weights_path=model_path)
 
     test_factory = make_data_factory(config, data_dir, "test")
     steps = (

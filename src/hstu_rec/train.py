@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
 
 
 def __getattr__(name: str):
@@ -69,9 +68,8 @@ def main(
         data_dir = args.data
 
     import keras
-    import numpy as np
     from hstu_rec.dataset import load_config, make_data_factory
-    from hstu_rec.model import build_model
+    from hstu_rec.model import build_model_from_config
 
     config = load_config(config_path)
 
@@ -80,78 +78,7 @@ def main(
         print(f"Mixed precision policy: {config.training.mixed_precision}")
 
     num_devices = setup_distribution(config)
-
-    vocab_size_path = Path(data_dir) / "vocab_size.txt"
-    if not vocab_size_path.exists():
-        raise FileNotFoundError(
-            f"vocab_size.txt not found in {data_dir}. Run preprocess first."
-        )
-    vocab_size = int(vocab_size_path.read_text().strip())
-
-    item_probs = None
-    probs_path = Path(data_dir) / "item_probs.npy"
-    if config.training.use_in_batch_negatives:
-        if probs_path.exists():
-            item_probs = np.load(probs_path)
-        else:
-            print(
-                f"WARNING: use_in_batch_negatives=True but {probs_path} not found; "
-                "log-Q popularity correction disabled."
-            )
-
-    item_metadata = None
-    if config.model.use_item_metadata:
-        from hstu_rec.preprocess.metadata import load_item_metadata
-        item_metadata = load_item_metadata(data_dir)
-
-    title_embeddings = None
-    if config.model.use_title_embeddings:
-        from hstu_rec.preprocess.metadata import load_title_embeddings
-        title_embeddings = load_title_embeddings(data_dir, as_float16=True)
-
-    sid_arr = None
-    if config.model.use_semantic_ids or config.model.history_profile == "sid":
-        from hstu_rec.preprocess.semantic_ids import load_or_build_semantic_ids, write_semantic_ids
-        sid_arr = load_or_build_semantic_ids(
-            data_dir=data_dir,
-            item_metadata=item_metadata,
-            title_embeddings=title_embeddings,
-            num_levels=config.model.semantic_id_levels,
-            codebook_size=config.model.semantic_id_codebook_size,
-            vocab_size=vocab_size,
-        )
-        os.makedirs(config.training.model_dir, exist_ok=True)
-        write_semantic_ids(config.training.model_dir, sid_arr)
-
-    model = build_model(
-        vocab_size=vocab_size,
-        max_sequence_length=config.model.max_sequence_length,
-        model_dim=config.model.model_dim,
-        num_heads=config.model.num_heads,
-        num_layers=config.model.num_layers,
-        dropout=config.model.dropout,
-        learning_rate=config.model.learning_rate,
-        num_sampled=config.training.num_sampled,
-        use_timestamps=config.model.use_timestamps,
-        train_steps=config.training.train_steps,
-        use_in_batch_negatives=config.training.use_in_batch_negatives,
-        item_probs=item_probs,
-        item_metadata=item_metadata,
-        use_ratings=config.model.use_ratings,
-        title_embeddings=title_embeddings,
-        use_spatial_bias=config.model.use_spatial_bias,
-        use_periodic_time=config.model.use_periodic_time,
-        use_candidate_distance_bias=config.model.use_candidate_distance_bias,
-        num_geo_negatives=config.training.num_geo_negatives,
-        geo_loss_weight=config.training.geo_loss_weight,
-        steps_per_execution=config.training.steps_per_execution,
-        semantic_ids=sid_arr if config.model.use_semantic_ids else None,
-        semantic_codebook_size=config.model.semantic_id_codebook_size,
-        semantic_id_aux_weight=config.model.semantic_id_aux_weight,
-        use_gated_fusion=config.model.use_gated_fusion,
-        history_profile=config.model.history_profile,
-        profile_semantic_ids=sid_arr if config.model.history_profile == "sid" else None,
-    )
+    model = build_model_from_config(config, data_dir, for_eval=False)
 
     train_ds = make_data_factory(config, data_dir, "train").make()
     val_factory = make_data_factory(config, data_dir, "val")
