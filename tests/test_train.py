@@ -478,3 +478,65 @@ def test_decoupled_geo_loss_weight_active_and_unbiased():
     )(item_bias0, np.float32(0.05))
     np.testing.assert_allclose(np.asarray(g_bias_w), np.asarray(g_bias_0), atol=1e-6)
     np.testing.assert_allclose(np.asarray(g_temp_w), np.asarray(g_temp_0), atol=1e-6)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("mode", ["low_rank", "sid_hybrid"])
+def test_compressed_item_embedding_modes_train_and_eval(mode, tmp_path):
+    """CompressedItemEmbedding (low_rank, sid_hybrid) trains, saves, reloads, and chunks identically."""
+    import numpy as np
+    from hstu_rec.model import build_model
+
+    rng = np.random.default_rng(123)
+    V = 32
+    sids = np.zeros((V + 1, 3), dtype=np.int32)
+    sids[1:] = rng.integers(1, 5, size=(V, 3), dtype=np.int32)
+    model = build_model(
+        vocab_size=V,
+        max_sequence_length=6,
+        model_dim=32,
+        num_heads=4,
+        num_layers=1,
+        dropout=0.0,
+        learning_rate=1e-3,
+        num_sampled=8,
+        semantic_ids=sids,
+        semantic_codebook_size=4,
+        item_embedding_mode=mode,
+        item_embedding_dim=8,
+        item_hash_buckets=16,
+    )
+    x = {"input_ids": rng.integers(1, V + 1, size=(4, 6), dtype=np.int32)}
+    y = rng.integers(1, V + 1, size=(4, 6), dtype=np.int32)
+    hist = model.fit(x, y, batch_size=2, epochs=1, verbose=0)
+    assert np.isfinite(float(hist.history["loss"][0]))
+
+    # Chunked lookup must match direct lookup
+    full_via_call = np.asarray(model.hstu.item_embedding(np.arange(V + 1, dtype=np.int32)))
+    full_via_chunk = np.asarray(model.base_embedding_chunk(0, V + 1))
+    np.testing.assert_allclose(full_via_chunk, full_via_call, atol=1e-5)
+
+    # Save + reload roundtrip
+    w_path = tmp_path / f"{mode}.weights.h5"
+    model.save_weights(w_path)
+    logits_before = np.asarray(model(x, training=False))
+
+    model2 = build_model(
+        vocab_size=V,
+        max_sequence_length=6,
+        model_dim=32,
+        num_heads=4,
+        num_layers=1,
+        dropout=0.0,
+        learning_rate=1e-3,
+        num_sampled=8,
+        semantic_ids=sids,
+        semantic_codebook_size=4,
+        item_embedding_mode=mode,
+        item_embedding_dim=8,
+        item_hash_buckets=16,
+    )
+    model2.ensure_built()
+    model2.load_weights(w_path)
+    logits_after = np.asarray(model2(x, training=False))
+    np.testing.assert_allclose(logits_after, logits_before, atol=1e-5)

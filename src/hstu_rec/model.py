@@ -9,6 +9,7 @@ import keras
 import numpy as np
 
 from hstu_rec.encoders import (
+    CompressedItemEmbedding,
     HistoryProfileEncoder,
     ItemMetadataEncoder,
     LastNonPaddingToken,
@@ -59,6 +60,10 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         use_gated_fusion: bool = False,
         history_profile: str = "none",
         profile_semantic_ids=None,
+        item_embedding_mode: str = "flat",
+        item_embedding_dim: int = 32,
+        item_hash_buckets: int = 131_072,
+        item_embedding_semantic_ids=None,
         **kwargs,
     ):
         super().__init__(name="hstu_rec", **kwargs)
@@ -71,6 +76,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         self._num_geo_negatives = num_geo_negatives
         self._geo_loss_weight = float(geo_loss_weight)
         self._semantic_id_aux_weight = float(semantic_id_aux_weight)
+        self._item_embedding_mode = item_embedding_mode
 
         self._probs_tensor = (
             add_static_table(self, "item_probs", item_probs, dtype="float32")
@@ -176,8 +182,28 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             else None
         )
 
+        if item_embedding_mode == "flat":
+            item_emb_layer = None
+        else:
+            emb_sids = (
+                item_embedding_semantic_ids
+                if item_embedding_semantic_ids is not None
+                else semantic_ids
+            )
+            item_emb_layer = CompressedItemEmbedding(
+                mode=item_embedding_mode,
+                vocab_size=self._vocab_size_with_pad,
+                model_dim=model_dim,
+                embed_dim=item_embedding_dim,
+                semantic_ids=emb_sids,
+                semantic_codebook_size=semantic_codebook_size,
+                num_hash_buckets=item_hash_buckets,
+                name="item_embedding",
+            )
+
         self.hstu = TimestampHSTU(
             meta_encoder=self.meta_encoder,
+            item_embedding_layer=item_emb_layer,
             vocab_size=self._vocab_size_with_pad,
             max_positions=max_sequence_length,
             model_dim=model_dim,
@@ -265,19 +291,40 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
 
     @property
     def embedding_table(self):
+        if hasattr(self.hstu.item_embedding, "full_table"):
+            return self.hstu.item_embedding.full_table()
         return self.hstu.item_embedding.embeddings
 
+    def base_embedding_chunk(self, start: int, end: int):
+        """Return ``(end - start, model_dim)`` base item embeddings without full-vocab intermediates."""
+        if hasattr(self.hstu.item_embedding, "chunk"):
+            return self.hstu.item_embedding.chunk(start, end)
+        return self.hstu.item_embedding.embeddings[start:end]
+
     def embed_items(self, item_ids):
-        emb = keras.ops.take(self.embedding_table, item_ids, axis=0)
+        emb = self.hstu.item_embedding(item_ids)
         if self.meta_encoder is not None:
             emb = self.meta_encoder.fused(item_ids, emb)
         return emb
 
-    def full_embedding_table(self):
-        table = self.embedding_table
-        if self.meta_encoder is not None:
-            table = self.meta_encoder.full_fused_table(table)
-        return table
+    def full_embedding_table(self, chunk_size: int = 262_144):
+        if not hasattr(self.hstu.item_embedding, "chunk"):
+            table = self.hstu.item_embedding.embeddings
+            if self.meta_encoder is not None:
+                table = self.meta_encoder.full_fused_table(table, chunk_size=chunk_size)
+            return table
+        n = self._vocab_size_with_pad
+        if n <= chunk_size:
+            base = self.base_embedding_chunk(0, n)
+            return self.meta_encoder.fused_chunk(0, n, base) if self.meta_encoder is not None else base
+        chunks = []
+        for s in range(0, n, chunk_size):
+            e = min(s + chunk_size, n)
+            base = self.base_embedding_chunk(s, e)
+            chunks.append(
+                self.meta_encoder.fused_chunk(s, e, base) if self.meta_encoder is not None else base
+            )
+        return keras.ops.concatenate(chunks, axis=0)
 
     def encode_sequence(self, inputs, training=False):
         input_ids = inputs["input_ids"]
@@ -354,14 +401,15 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
 
     def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
         if training:
+            use_embed_fn = self.meta_encoder is not None or self._item_embedding_mode != "flat"
             loss = sampled_softmax_loss(
-                self.embedding_table,
+                None if use_embed_fn else self.embedding_table,
                 y_pred,
                 y,
                 self._num_sampled,
                 seed=self._seed_generator,
                 temperature=self.temperature,
-                embed_fn=self.embed_items if self.meta_encoder is not None else None,
+                embed_fn=self.embed_items if use_embed_fn else None,
                 vocab_size=self._vocab_size_with_pad,
                 use_in_batch_negatives=self._use_in_batch_negatives,
                 item_probs=self._probs_tensor,
@@ -436,6 +484,10 @@ def build_model(
     use_gated_fusion: bool = False,
     history_profile: str = "none",
     profile_semantic_ids=None,
+    item_embedding_mode: str = "flat",
+    item_embedding_dim: int = 32,
+    item_hash_buckets: int = 131_072,
+    item_embedding_semantic_ids=None,
 ) -> HSTURecommender:
     """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
     if train_steps is not None and train_steps > 0:
@@ -477,6 +529,10 @@ def build_model(
         use_gated_fusion=use_gated_fusion,
         history_profile=history_profile,
         profile_semantic_ids=profile_semantic_ids,
+        item_embedding_mode=item_embedding_mode,
+        item_embedding_dim=item_embedding_dim,
+        item_hash_buckets=item_hash_buckets,
+        item_embedding_semantic_ids=item_embedding_semantic_ids,
     )
     model.compile(
         optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2),
@@ -527,7 +583,12 @@ def build_model_from_config(
         title_embeddings = load_title_embeddings(data_dir, as_float16=True)
 
     sid_arr = None
-    if config.model.use_semantic_ids or config.model.history_profile == "sid":
+    needs_sids = (
+        config.model.use_semantic_ids
+        or config.model.history_profile == "sid"
+        or config.model.item_embedding_mode == "sid_hybrid"
+    )
+    if needs_sids:
         from hstu_rec.preprocess.semantic_ids import (
             load_or_build_semantic_ids,
             load_semantic_ids,
@@ -576,6 +637,10 @@ def build_model_from_config(
         use_gated_fusion=config.model.use_gated_fusion,
         history_profile=config.model.history_profile,
         profile_semantic_ids=sid_arr if config.model.history_profile == "sid" else None,
+        item_embedding_mode=config.model.item_embedding_mode,
+        item_embedding_dim=config.model.item_embedding_dim,
+        item_hash_buckets=config.model.item_hash_buckets,
+        item_embedding_semantic_ids=sid_arr if config.model.item_embedding_mode == "sid_hybrid" else None,
     )
 
     if weights_path is not None:

@@ -241,3 +241,151 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             for s in range(0, n, chunk_size)
         ]
         return keras.ops.concatenate(chunks, axis=0)
+
+
+class CompressedItemEmbedding(_TrainableOnlySerializationMixin, keras.layers.Layer):
+    """Drop-in compressed replacement for the flat ``(V+1, D)`` item embedding table (Track A3).
+
+    Modes:
+      - ``"low_rank"``: collision-free ``(V+1, embed_dim)`` embedding projected to ``model_dim``.
+        At ``embed_dim=32`` (vs ``model_dim=256``), cuts item-table params and AdamW state by 8x.
+      - ``"sid_hybrid"``: ``O(1)`` in catalog size — combines an exact 2-level Semantic ID prefix
+        embedding ``(c1, c2)`` with two independent multiplicative-hashed per-POI residual tables,
+        projected to ``model_dim``. Disambiguates colliding Semantic IDs while eliminating the
+        ``O(V)`` embedding table completely.
+    """
+
+    def __init__(
+        self,
+        *,
+        mode: str,
+        vocab_size: int,
+        model_dim: int,
+        embed_dim: int = 32,
+        semantic_ids=None,
+        semantic_codebook_size: int = 256,
+        num_hash_buckets: int = 131_072,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        if mode not in ("low_rank", "sid_hybrid"):
+            raise ValueError(f"CompressedItemEmbedding mode must be 'low_rank' or 'sid_hybrid', got {mode!r}")
+        self._mode = mode
+        self._vocab_size = int(vocab_size)
+        self._model_dim = int(model_dim)
+        self._embed_dim = int(embed_dim)
+        self._num_hash_buckets = int(num_hash_buckets)
+        init = keras.initializers.RandomNormal(stddev=0.02)
+
+        if mode == "low_rank":
+            self.emb = keras.layers.Embedding(
+                input_dim=self._vocab_size,
+                output_dim=self._embed_dim,
+                embeddings_initializer=init,
+                dtype=self.dtype_policy,
+                name="low_rank_emb",
+            )
+            self.proj = keras.layers.Dense(
+                self._model_dim,
+                use_bias=False,
+                dtype=self.dtype_policy,
+                name="low_rank_proj",
+            )
+        else:
+            if semantic_ids is None:
+                raise ValueError("item_embedding_mode='sid_hybrid' requires semantic_ids (set use_semantic_ids or provide SIDs).")
+            sem = np.asarray(semantic_ids, dtype=np.int32)
+            if sem.ndim != 2 or sem.shape[1] < 2:
+                raise ValueError(f"sid_hybrid requires semantic_ids with >=2 levels, got shape {sem.shape}")
+            if sem.shape[0] != self._vocab_size:
+                raise ValueError(
+                    f"semantic_ids rows ({sem.shape[0]}) must match vocab_size ({self._vocab_size})"
+                )
+            k = int(semantic_codebook_size)
+            c1 = sem[:, 0]
+            c2 = sem[:, 1]
+            valid_sid = (c1 > 0) & (c2 > 0)
+            prefix_ids = np.where(valid_sid, (c1 - 1) * k + (c2 - 1) + 1, 0).astype(np.int32)
+            prefix_ids[0] = 0
+
+            # Deterministic 64-bit multiplicative double-hashing into 1..B (0 = padding)
+            ids_u64 = np.arange(self._vocab_size, dtype=np.uint64)
+            b = np.uint64(self._num_hash_buckets)
+            h1 = (((ids_u64 * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(16)) % b + np.uint64(1)).astype(np.int32)
+            h2 = (((ids_u64 * np.uint64(0xBF58476D1CE4E5B9)) >> np.uint64(16)) % b + np.uint64(1)).astype(np.int32)
+            h1[0] = 0
+            h2[0] = 0
+
+            self._prefix_ids = add_static_table(self, "sid_prefix_ids", prefix_ids, dtype="int32")
+            self._h1 = add_static_table(self, "hash_ids_1", h1, dtype="int32")
+            self._h2 = add_static_table(self, "hash_ids_2", h2, dtype="int32")
+
+            self.prefix_emb = keras.layers.Embedding(
+                input_dim=k * k + 1,
+                output_dim=self._embed_dim,
+                embeddings_initializer=init,
+                dtype=self.dtype_policy,
+                name="sid_prefix_emb",
+            )
+            self.hash_emb_1 = keras.layers.Embedding(
+                input_dim=self._num_hash_buckets + 1,
+                output_dim=self._embed_dim,
+                embeddings_initializer=init,
+                dtype=self.dtype_policy,
+                name="hash_emb_1",
+            )
+            self.hash_emb_2 = keras.layers.Embedding(
+                input_dim=self._num_hash_buckets + 1,
+                output_dim=self._embed_dim,
+                embeddings_initializer=init,
+                dtype=self.dtype_policy,
+                name="hash_emb_2",
+            )
+            self.proj = keras.layers.Dense(
+                self._model_dim,
+                use_bias=False,
+                dtype=self.dtype_policy,
+                name="hybrid_proj",
+            )
+
+    def build(self, input_shape):
+        if self._mode == "low_rank":
+            self.emb.build(input_shape)
+            self.proj.build((*input_shape, self._embed_dim))
+        else:
+            self.prefix_emb.build(input_shape)
+            self.hash_emb_1.build(input_shape)
+            self.hash_emb_2.build(input_shape)
+            self.proj.build((*input_shape, 3 * self._embed_dim))
+        super().build(input_shape)
+
+    def call(self, item_ids):
+        if self._mode == "low_rank":
+            return self.proj(self.emb(item_ids))
+        p = self.prefix_emb(keras.ops.take(self._prefix_ids, item_ids, axis=0))
+        h1 = self.hash_emb_1(keras.ops.take(self._h1, item_ids, axis=0))
+        h2 = self.hash_emb_2(keras.ops.take(self._h2, item_ids, axis=0))
+        out = self.proj(keras.ops.concatenate([p, h1, h2], axis=-1))
+        mask = keras.ops.cast(keras.ops.not_equal(item_ids, 0), out.dtype)
+        return out * keras.ops.expand_dims(mask, axis=-1)
+
+    def chunk(self, start: int, end: int):
+        """Materialize ``(end - start, model_dim)`` base embeddings without full-vocab intermediates."""
+        if self._mode == "low_rank":
+            return self.proj(keras.ops.cast(self.emb.embeddings[start:end], self.compute_dtype))
+        p = self.prefix_emb(self._prefix_ids[start:end])
+        h1 = self.hash_emb_1(self._h1[start:end])
+        h2 = self.hash_emb_2(self._h2[start:end])
+        out = self.proj(keras.ops.concatenate([p, h1, h2], axis=-1))
+        if start == 0 and end > 0:
+            idx = keras.ops.arange(start, end, dtype="int32")
+            mask = keras.ops.cast(keras.ops.not_equal(idx, 0), out.dtype)
+            out = out * keras.ops.expand_dims(mask, axis=-1)
+        return out
+
+    def full_table(self, chunk_size: int = 262_144):
+        n = self._vocab_size
+        if n <= chunk_size:
+            return self.chunk(0, n)
+        chunks = [self.chunk(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
+        return keras.ops.concatenate(chunks, axis=0)

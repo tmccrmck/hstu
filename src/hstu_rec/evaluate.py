@@ -11,8 +11,9 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
 
     if hasattr(model, "ensure_built"):
         model.ensure_built()
-    emb = model.embedding_table.value
-    n = int(emb.shape[0])
+    use_chunk_fn = hasattr(model, "base_embedding_chunk")
+    emb = None if use_chunk_fn else model.embedding_table.value
+    n = int(model._vocab_size_with_pad) if use_chunk_fn else int(emb.shape[0])
     policy_dtype = keras.mixed_precision.global_policy().compute_dtype
     out_dtype = (
         jnp.bfloat16
@@ -22,7 +23,8 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
     chunks = []
     for s in range(0, n, chunk_size):
         e = min(s + chunk_size, n)
-        part = jnp.asarray(emb[s:e], dtype=jnp.float32)
+        raw_part = model.base_embedding_chunk(s, e) if use_chunk_fn else emb[s:e]
+        part = jnp.asarray(raw_part, dtype=jnp.float32)
         if model.meta_encoder is not None:
             part = jnp.asarray(model.meta_encoder.fused_chunk(s, e, part), dtype=jnp.float32)
         norm = jnp.sqrt(jnp.sum(part * part, axis=-1, keepdims=True) + 1e-6)

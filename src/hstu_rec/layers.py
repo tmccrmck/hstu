@@ -5,6 +5,7 @@ import keras
 
 # Re-export split submodules so existing `from hstu_rec.layers import ...` stays backwards-compatible.
 from hstu_rec.encoders import (  # noqa: F401
+    CompressedItemEmbedding,
     HistoryProfileEncoder,
     ItemMetadataEncoder,
     LastNonPaddingToken,
@@ -287,6 +288,7 @@ class TimestampHSTU(keras.layers.Layer):
         scale_by_sqrt_dim: bool = False,
         add_head: bool = True,
         meta_encoder=None,
+        item_embedding_layer=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -296,12 +298,16 @@ class TimestampHSTU(keras.layers.Layer):
         self._add_head = add_head
         self._meta_encoder = meta_encoder
 
-        self.item_embedding = keras.layers.Embedding(
-            input_dim=vocab_size,
-            output_dim=model_dim,
-            embeddings_initializer=keras.initializers.RandomNormal(stddev=0.02),
-            dtype=self.dtype_policy,
-            name="item_embedding",
+        self.item_embedding = (
+            item_embedding_layer
+            if item_embedding_layer is not None
+            else keras.layers.Embedding(
+                input_dim=vocab_size,
+                output_dim=model_dim,
+                embeddings_initializer=keras.initializers.RandomNormal(stddev=0.02),
+                dtype=self.dtype_policy,
+                name="item_embedding",
+            )
         )
         self.position_embedding = (
             PositionEmbedding(
@@ -372,7 +378,12 @@ class TimestampHSTU(keras.layers.Layer):
         embeddings = self.final_norm(embeddings)
         if not self._add_head:
             return embeddings
-        emb_w = keras.ops.cast(self.item_embedding.embeddings, embeddings.dtype)
+        raw_table = (
+            self.item_embedding.full_table()
+            if hasattr(self.item_embedding, "full_table")
+            else self.item_embedding.embeddings
+        )
+        emb_w = keras.ops.cast(raw_table, embeddings.dtype)
         return keras.ops.matmul(embeddings, keras.ops.transpose(emb_w))
 
     def compute_output_shape(self, inputs_shape):

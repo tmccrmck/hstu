@@ -44,6 +44,9 @@ class ModelConfig:
     semantic_id_aux_weight: float = 0.0
     use_gated_fusion: bool = False
     history_profile: str = "none"  # none | sid | embedding: summary of pre-window visits
+    item_embedding_mode: str = "flat"  # flat | low_rank | sid_hybrid (Track A3 compression)
+    item_embedding_dim: int = 32  # inner rank for low_rank or per-table dim for sid_hybrid
+    item_hash_buckets: int = 131072  # hash buckets per residual table for sid_hybrid
 
 
 @dataclasses.dataclass
