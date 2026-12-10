@@ -39,7 +39,16 @@ def recommend_ids(
         rat = ratings if ratings is not None else [5] * len(history_ids)
         inputs["ratings"] = np.array([_pad_left(rat, max_sequence_length)], dtype=np.int32)
 
-    logits = np.asarray(model(inputs, training=False))[0].copy()  # (vocab_size+1,)
+    if (
+        getattr(model, "_vocab_size", 0) > 500_000
+        and hasattr(model, "score_with_table")
+    ):
+        from hstu_rec.evaluate import _precompute_norm_table_chunked
+
+        norm_table = _precompute_norm_table_chunked(model)
+        logits = np.asarray(model.score_with_table(inputs, norm_table))[0].copy()
+    else:
+        logits = np.asarray(model(inputs, training=False))[0].copy()  # (vocab_size+1,)
     logits[0] = -1e9  # never recommend padding
     if exclude_seen:
         for seen_id in history_ids:

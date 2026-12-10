@@ -22,7 +22,7 @@ os.environ["JAX_COMPILATION_CACHE_DIR"] = "/tmp/jax_cache"
 REPO_URL = "https://github.com/tmccrmck/hstu.git"
 REPO_DIR = Path("/tmp/hstu")
 OUT_DIR = Path("/kaggle/working")
-CONFIG_PATH = "configs/gmaps_us_lowrank32_gpu.yaml"
+CONFIG_PATH = "configs/gmaps_us_emb_profile_gpu.yaml"
 
 
 def run(cmd: list[str], cwd: Path | None = None, check: bool = True, env: dict | None = None) -> int:
@@ -66,19 +66,21 @@ def main() -> None:
     data_dir = find_mounted_data_dir()
     print(f"Using pre-mounted 51-state US shuffled data: {data_dir}", flush=True)
     print(
-        "Baseline tpu-v7 reference (flat 2.88M x 256, 8.9 GB ckpt, 250k nationwide test): "
-        "HR@10=0.0492  NDCG@10=0.0239  (Ep 5 best val_hr=0.0609 val_ndcg=0.0298)",
+        "Baseline references (250k nationwide test): "
+        "tpu-v7 (flat 8.9GB) HR@10=0.0492 NDCG@10=0.0239 | "
+        "gpu-v8 (low_rank32 1.8GB, 6ep) HR@10=0.0496 NDCG@10=0.0239 "
+        "(tail=0.0158, len50=0.0335, Ep 6 val_hr=0.0624 val_ndcg=0.0302)",
         flush=True,
     )
 
     import yaml
     cfg = yaml.safe_load((REPO_DIR / CONFIG_PATH).read_text())
-    ckpt_dir = OUT_DIR / "runs" / "gmaps_us_lowrank32"
+    ckpt_dir = OUT_DIR / "runs" / "gmaps_us_emb_profile"
     cfg["training"]["model_dir"] = str(ckpt_dir)
-    gpu_cfg = Path("/tmp/gmaps_us_lowrank32_gpu.yaml")
+    gpu_cfg = Path("/tmp/gmaps_us_emb_profile_gpu.yaml")
     gpu_cfg.write_text(yaml.safe_dump(cfg))
 
-    # Stage 1: Train 6 epochs across 2x T4 DataParallel with fast precomputed-table validation
+    # Stage 1: Train 8 epochs across 2x T4 DataParallel with fast precomputed-table validation
     run(
         [sys.executable, "-c", f"from hstu_rec.train import main; main('{gpu_cfg}', '{data_dir}')"],
         cwd=REPO_DIR,

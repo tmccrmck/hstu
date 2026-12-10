@@ -1,6 +1,6 @@
 {
-  "id": "trentmccormick/hstu-rec-gmaps-us-gpu-v8-lowrank32",
-  "title": "HSTU Rec GMaps US GPU v8 LowRank32",
+  "id": "trentmccormick/hstu-rec-gmaps-us-gpu-v9-emb-profile",
+  "title": "HSTU Rec GMaps US GPU v9 EmbProfile",
   "code_file": "run_us_lowrank32_gpu.py",
   "language": "python",
   "kernel_type": "script",
