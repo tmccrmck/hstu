@@ -1,0 +1,18 @@
+{
+  "id": "trentmccormick/hstu-rec-gmaps-us-gpu-v8-lowrank32",
+  "title": "HSTU Rec GMaps US GPU v8 LowRank32",
+  "code_file": "run_us_lowrank32_gpu.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "machine_shape": "NvidiaTeslaT4",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "trentmccormick/hstu-rec-gmaps-us-shuffled-data"
+  ],
+  "model_sources": []
+}

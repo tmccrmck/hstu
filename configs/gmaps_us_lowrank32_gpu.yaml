@@ -1,0 +1,49 @@
+dataset:
+  name: gmaps_us_shuffled
+  format: google_maps
+  states: ["ALL"]          # All 50 US states + District of Columbia (51 total)
+  min_interactions: 10
+  num_train_shards: 64
+  max_geo_cells: 65536
+  tfrecord_compression: GZIP
+  train_windows: 1
+  history_profile_len: 150
+
+model:
+  vocab_size: null
+  max_sequence_length: 50
+  model_dim: 256
+  num_heads: 8
+  num_layers: 4
+  dropout: 0.2
+  learning_rate: 0.0015
+  use_timestamps: true
+  use_periodic_time: true
+  use_spatial_bias: true
+  use_candidate_distance_bias: true
+  use_item_metadata: true
+  use_ratings: true
+  use_title_embeddings: true
+  use_gated_fusion: true
+  use_semantic_ids: true
+  semantic_id_levels: 3
+  semantic_id_codebook_size: 256
+  semantic_id_aux_weight: 0.0
+  history_profile: none
+  item_embedding_mode: low_rank   # Track A3: 2.88M x 32 -> 256 (~8x smaller, ~1.1 GB ckpt vs 8.9 GB)
+  item_embedding_dim: 32
+
+training:
+  batch_size: 512                 # 256/GPU across 2x T4 DataParallel (matches tpu-v7)
+  eval_batch_size: 64             # 32/GPU during DataParallel fast val; 64 on 1x T4 test eval
+  train_steps: 30000              # 6 epochs (tpu-v7 peaked at Ep 5; low_rank32 resists overfitting)
+  steps_per_eval: 500             # 32,000 nationwide val users per epoch (matches tpu-v7)
+  steps_per_loop: 5000
+  model_dir: runs/gmaps_us_lowrank32
+  num_sampled: 1024
+  use_in_batch_negatives: true
+  num_geo_negatives: 4
+  geo_loss_weight: 0.0
+  mixed_precision: mixed_float16  # T4 Tensor Cores
+  steps_per_execution: 25
+  shard_embeddings: false         # DataParallel on 2x T4 (avoids ModelParallel NCCL deadlock)

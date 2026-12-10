@@ -93,20 +93,53 @@ def main(
     total_epochs = max(1, config.training.train_steps // config.training.steps_per_loop)
     epochs = min(total_epochs, max_epochs) if max_epochs is not None else total_epochs
 
+    # For large catalogues (>500k POIs) on JAX, evaluate validation once per epoch via
+    # chunked precomputed-table scoring (0 KB MLIR capture, builds the full item table
+    # once per epoch instead of once per validation batch, freeing VRAM after val).
+    use_fast_val = (
+        model._vocab_size > 500_000
+        and keras.backend.backend() == "jax"
+        and config.training.steps_per_eval > 0
+    )
+    callbacks: list[keras.callbacks.Callback] = []
+    if use_fast_val:
+        import time
+        from hstu_rec.evaluate import _evaluate_with_precomputed_table
+
+        class _PrecomputedValCallback(keras.callbacks.Callback):
+            def on_epoch_end(self, epoch, logs=None):
+                t0 = time.perf_counter()
+                res = _evaluate_with_precomputed_table(
+                    self.model, val_ds, steps=config.training.steps_per_eval
+                )
+                dt = time.perf_counter() - t0
+                if logs is not None:
+                    logs["val_hr_at_10"] = res["hr@10"]
+                    logs["val_ndcg_at_10"] = res["ndcg@10"]
+                print(
+                    f"Epoch {epoch + 1}/{epochs} fast val ({res['n_users']:,} users, {dt:.1f}s): "
+                    f"val_hr_at_10={res['hr@10']:.4f}  val_ndcg_at_10={res['ndcg@10']:.4f}",
+                    flush=True,
+                )
+
+        callbacks.append(_PrecomputedValCallback())
+
+    callbacks.append(
+        keras.callbacks.ModelCheckpoint(
+            filepath=weights_path,
+            save_best_only=True,
+            save_weights_only=True,
+            monitor="val_ndcg_at_10",
+            mode="max",
+        )
+    )
+
     model.fit(
         train_ds,
-        validation_data=val_ds,
+        validation_data=None if use_fast_val else val_ds,
         steps_per_epoch=config.training.steps_per_loop,
         epochs=epochs,
-        validation_steps=config.training.steps_per_eval,
-        callbacks=[
-            keras.callbacks.ModelCheckpoint(
-                filepath=weights_path,
-                save_best_only=True,
-                save_weights_only=True,
-                monitor="val_ndcg_at_10",
-                mode="max",
-            ),
-        ],
+        validation_steps=None if use_fast_val else config.training.steps_per_eval,
+        callbacks=callbacks,
     )
     print(f"Training complete. Weights saved to {weights_path}")
