@@ -1,0 +1,18 @@
+{
+  "id": "trentmccormick/hstu-rec-semantic-id-audit",
+  "title": "HSTU Rec Semantic ID Audit",
+  "code_file": "run_semantic_id_audit.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "trentmccormick/hstu-rec-gmaps-ny-preprocess",
+    "trentmccormick/hstu-rec-gmaps-us-shuffled-data"
+  ],
+  "model_sources": []
+}
