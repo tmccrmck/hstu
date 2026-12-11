@@ -1,0 +1,19 @@
+{
+  "id": "trentmccormick/hstu-rec-us-error-analysis",
+  "title": "HSTU Rec US Error Analysis",
+  "code_file": "run_error_analysis.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "machine_shape": "NvidiaTeslaT4",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "trentmccormick/hstu-rec-gmaps-us-shuffled-data",
+    "trentmccormick/hstu-rec-gmaps-us-gpu-v9-embprofile"
+  ],
+  "model_sources": []
+}
