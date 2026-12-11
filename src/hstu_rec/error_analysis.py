@@ -107,6 +107,24 @@ def summarize_error_analysis(
             }
         summary["popularity"] = pop_summary
 
+    # History-length slice metrics (len 1-19 / 20-49 / 50 capped)
+    from hstu_rec.slices import length_bucket_names, length_buckets
+
+    lb = length_buckets(seq_lens)
+    len_summary = {}
+    for b_idx, lname in length_bucket_names(max_len=input_ids.shape[1]).items():
+        m = lb == b_idx
+        cnt = int(m.sum())
+        len_summary[lname] = {
+            "n_users": cnt,
+            "share": float(cnt / n),
+            "hr@10": float(hit10[m].mean()) if cnt else 0.0,
+            "hr@100": float((ranks[m] <= 100).mean()) if cnt else 0.0,
+            "ndcg@10": float(hit_pos[m].mean()) if cnt else 0.0,
+            "median_rank": float(np.median(ranks[m])) if cnt else 0.0,
+        }
+    summary["history_length"] = len_summary
+
     # Geographic diagnostics
     if item_metadata is not None and "latitudes" in item_metadata and "longitudes" in item_metadata:
         lats = np.asarray(item_metadata["latitudes"], dtype=np.float64)
@@ -264,6 +282,13 @@ def format_error_analysis(name: str, summary: dict[str, object]) -> str:
                 f"  {bname:<6} share={m['share']*100:5.1f}%  HR@10={m['hr@10']:.4f}  "
                 f"HR@100={m['hr@100']:.4f}  NDCG@10={m['ndcg@10']:.4f}  med_rank={m['median_rank']:.0f}"
             )
+    if "history_length" in summary:
+        lines.append("History-length slices:")
+        for lname, m in summary["history_length"].items():
+            lines.append(
+                f"  {lname:<16} share={m['share']*100:5.1f}%  HR@10={m['hr@10']:.4f}  "
+                f"HR@100={m['hr@100']:.4f}  NDCG@10={m['ndcg@10']:.4f}  med_rank={m['median_rank']:.0f}"
+            )
     if "geography" in summary:
         g = summary["geography"]
         lines.append(
@@ -357,8 +382,13 @@ def collect_split_predictions(
     steps: int | None = None,
     k: int = 10,
     chunk_size: int = 262_144,
+    exclude_seen: bool = False,
 ) -> dict[str, object]:
-    """Score a split with 0 KB MLIR capture and return per-user ranks, top-K IDs, and logit diffs."""
+    """Score a split with 0 KB MLIR capture and return per-user ranks, top-K IDs, and logit diffs.
+
+    When ``exclude_seen=True``, masks every item already present in ``input_ids`` (and ``old_ids``
+    when present) to ``-1e9`` before computing ``top_k``, exact target rank, and logit attribution.
+    """
     import jax
     import jax.numpy as jnp
     import keras
@@ -393,9 +423,17 @@ def collect_split_predictions(
             bs = keras.ops.shape(logits)[0]
             pad_col = keras.ops.full((bs, 1), -1e9, dtype="float32")
             logits = keras.ops.concatenate([pad_col, logits[:, 1:]], axis=1)
+            row_idx = jnp.arange(bs)
+
+            if exclude_seen:
+                seen_ids = (
+                    jnp.concatenate([inputs["input_ids"], inputs["old_ids"]], axis=1)
+                    if "old_ids" in inputs
+                    else inputs["input_ids"]
+                )
+                logits = logits.at[row_idx[:, None], seen_ids].set(-1e9)
 
             _, top_idx = jax.lax.top_k(logits, k)
-            row_idx = jnp.arange(bs)
             top1_idx = top_idx[:, 0]
             tgt_logit = logits[row_idx, targets]
             rank = jnp.sum(logits > tgt_logit[:, None], axis=1, dtype=jnp.int32) + 1
@@ -449,6 +487,7 @@ def main(
     output_dir: str | None = None,
     max_test_users: int = 250_000,
     max_val_users: int = 32_000,
+    exclude_seen: bool = False,
 ) -> None:
     if any(a is None for a in (config_path, data_dir, model_path, output_dir)):
         parser = argparse.ArgumentParser(description="Run HSTU error analysis on val and test splits")
@@ -458,6 +497,11 @@ def main(
         parser.add_argument("--out", required=True)
         parser.add_argument("--max-test-users", type=int, default=250_000)
         parser.add_argument("--max-val-users", type=int, default=32_000)
+        parser.add_argument(
+            "--exclude-seen",
+            action="store_true",
+            help="Mask input_ids (+ old_ids) before ranking and error attribution",
+        )
         args = parser.parse_args()
         config_path = args.config
         data_dir = args.data
@@ -465,6 +509,7 @@ def main(
         output_dir = args.out
         max_test_users = args.max_test_users
         max_val_users = args.max_val_users
+        exclude_seen = args.exclude_seen
 
     import keras
     from hstu_rec.dataset import load_config, make_data_factory
@@ -500,7 +545,9 @@ def main(
         t0 = time.perf_counter()
         factory = make_data_factory(config, data_dir, split)
         steps = max(1, max_users // factory.batch_size)
-        preds = collect_split_predictions(model, factory.make(), norm_table=norm_table, steps=steps)
+        preds = collect_split_predictions(
+            model, factory.make(), norm_table=norm_table, steps=steps, exclude_seen=exclude_seen
+        )
         norm_table = preds["norm_table"]
         dt = time.perf_counter() - t0
         summary = summarize_error_analysis(
@@ -514,14 +561,17 @@ def main(
             semantic_ids=sids,
         )
         summary["eval_seconds"] = round(dt, 1)
+        summary["exclude_seen"] = bool(exclude_seen)
         reports[split] = summary
-        print(format_error_analysis(f"{split} ({dt:.1f}s)", summary), flush=True)
+        tag = f"{split}, exclude_seen={exclude_seen}, {dt:.1f}s"
+        print(format_error_analysis(tag, summary), flush=True)
 
         # Save compact per-user results for future paired significance tests
         ranks = preds["ranks"]
         hit10 = (ranks <= 10).astype(np.uint8)
         ndcg10 = np.where(ranks <= 10, 1.0 / np.log2(ranks.astype(np.float32) + 1.0), 0.0).astype(np.float32)
-        npz_path = out / f"per_user_{split}.npz"
+        suffix = "_no_seen" if exclude_seen else ""
+        npz_path = out / f"per_user_{split}{suffix}.npz"
         np.savez_compressed(
             npz_path,
             target_id=preds["targets"],
