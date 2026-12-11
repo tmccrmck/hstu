@@ -24,6 +24,7 @@ def sampled_softmax_loss(
     item_probs=None,
     anchor_ids=None,
     cand_dist_bias=None,
+    cand_cat_bias=None,
     geo_neighbors=None,
     num_geo_negatives: int = 0,
     geo_loss_weight: float = 0.0,
@@ -107,6 +108,11 @@ def sampled_softmax_loss(
         neg_logits = neg_logits + keras.ops.expand_dims(
             keras.ops.take(item_bias, neg_ids, axis=0), axis=0
         )
+    cat_vecs = None
+    if cand_cat_bias is not None:
+        cat_vecs = cand_cat_bias.precompute_user_vecs(flat_user)
+        true_logits = true_logits + cand_cat_bias.score_pairs(flat_targets, cat_vecs)
+        neg_logits = neg_logits + cand_cat_bias.score_matrix(neg_ids, cat_vecs)
     if cand_dist_bias is not None and anchor_ids is not None:
         if seq_ids is not None:
             cpts_2d, cv_2d = cand_dist_bias.prefix_centroids(seq_ids)
@@ -165,6 +171,8 @@ def sampled_softmax_loss(
             )
             if item_bias is not None:
                 geo_neg_logits = geo_neg_logits + keras.ops.take(item_bias, geo_neg_ids, axis=0)
+            if cand_cat_bias is not None:
+                geo_neg_logits = geo_neg_logits + cand_cat_bias.score_per_pos(geo_neg_ids, cat_vecs)
             if cand_dist_bias is not None:
                 geo_neg_logits = geo_neg_logits + cand_dist_bias.score_per_pos(
                     flat_anchors, geo_neg_ids, cpts=cpts, cv=cv, user_tables=user_tables, seq_ids=seq_ids

@@ -80,7 +80,28 @@ def _evaluate_with_precomputed_table(
             logits = model.score_with_table(inputs, table)
         _, top_idx = jax.lax.top_k(logits, k)
         hits = (top_idx == targets[:, None]).astype(jnp.float32)
-        return jnp.max(hits, axis=-1), jnp.sum(hits * discounts[None, :], axis=-1)
+        raw_hr = jnp.max(hits, axis=-1)
+        raw_ndcg = jnp.sum(hits * discounts[None, :], axis=-1)
+
+        seen_ids = (
+            jnp.concatenate([inputs["input_ids"], inputs["old_ids"]], axis=1)
+            if "old_ids" in inputs
+            else inputs["input_ids"]
+        )
+        in_seen = jnp.any(
+            (top_idx[:, :, None] == seen_ids[:, None, :]) & (seen_ids[:, None, :] > 0),
+            axis=-1,
+        )
+        seen_top1 = in_seen[:, 0].astype(jnp.float32)
+        seen_frac = jnp.mean(in_seen.astype(jnp.float32), axis=-1)
+
+        row_idx = jnp.arange(logits.shape[0])[:, None]
+        masked_logits = logits.at[row_idx, seen_ids].set(-1e9)
+        _, m_top_idx = jax.lax.top_k(masked_logits, k)
+        m_hits = (m_top_idx == targets[:, None]).astype(jnp.float32)
+        m_hr = jnp.max(m_hits, axis=-1)
+        m_ndcg = jnp.sum(m_hits * discounts[None, :], axis=-1)
+        return raw_hr, raw_ndcg, m_hr, m_ndcg, seen_top1, seen_frac
 
     buckets_np = np.asarray(item_buckets, dtype=np.int32) if item_buckets is not None else None
     max_len = getattr(model, "_max_sequence_length", None)
@@ -88,6 +109,10 @@ def _evaluate_with_precomputed_table(
     acc = SliceAccumulator()
     total_hr = 0.0
     total_ndcg = 0.0
+    total_m_hr = 0.0
+    total_m_ndcg = 0.0
+    total_seen_top1 = 0.0
+    total_seen_frac = 0.0
     total_users = 0
     for step_idx, batch in enumerate(test_ds):
         if steps is not None and step_idx >= steps:
@@ -102,12 +127,22 @@ def _evaluate_with_precomputed_table(
         y_np = np.asarray(batch_y, dtype=np.int32)
         x_dev = {key: _shard_batch_arr(val) for key, val in x_np.items()}
         y_dev = _shard_batch_arr(y_np)
-        hits_d, gains_d = eval_step(x_dev, y_dev, norm_table, var_values)
+        hits_d, gains_d, m_hits_d, m_gains_d, s_top1_d, s_frac_d = eval_step(
+            x_dev, y_dev, norm_table, var_values
+        )
         hits = np.asarray(hits_d, dtype=np.float64)
         gains = np.asarray(gains_d, dtype=np.float64)
+        m_hits = np.asarray(m_hits_d, dtype=np.float64)
+        m_gains = np.asarray(m_gains_d, dtype=np.float64)
+        s_top1 = np.asarray(s_top1_d, dtype=np.float64)
+        s_frac = np.asarray(s_frac_d, dtype=np.float64)
         if w_mask is not None:
             hits = hits[w_mask]
             gains = gains[w_mask]
+            m_hits = m_hits[w_mask]
+            m_gains = m_gains[w_mask]
+            s_top1 = s_top1[w_mask]
+            s_frac = s_frac[w_mask]
             input_ids_real = x_np["input_ids"][w_mask]
             y_real = y_np[w_mask]
         else:
@@ -115,6 +150,10 @@ def _evaluate_with_precomputed_table(
             y_real = y_np
         total_hr += float(hits.sum())
         total_ndcg += float(gains.sum())
+        total_m_hr += float(m_hits.sum())
+        total_m_ndcg += float(m_gains.sum())
+        total_seen_top1 += float(s_top1.sum())
+        total_seen_frac += float(s_frac.sum())
         total_users += int(y_real.shape[0])
 
         lb = length_buckets(np.count_nonzero(input_ids_real, axis=1))
@@ -129,6 +168,10 @@ def _evaluate_with_precomputed_table(
     return {
         "hr@10": total_hr / denom,
         "ndcg@10": total_ndcg / denom,
+        "hr@10_no_seen": total_m_hr / denom,
+        "ndcg@10_no_seen": total_m_ndcg / denom,
+        "seen_top1_rate": total_seen_top1 / denom,
+        "seen_in_top10_rate": total_seen_frac / denom,
         "n_users": total_users,
         "slices": acc.results(),
     }
@@ -261,6 +304,13 @@ def main(
     print(f"Test users evaluated : {results['n_users']}")
     print(f"HR@10                : {results['hr@10']:.4f}")
     print(f"NDCG@10              : {results['ndcg@10']:.4f}")
+    if "hr@10_no_seen" in results:
+        print(f"HR@10 (exclude seen) : {results['hr@10_no_seen']:.4f}")
+        print(f"NDCG@10 (excl. seen) : {results['ndcg@10_no_seen']:.4f}")
+        print(
+            f"Seen in raw Top-10   : {results['seen_in_top10_rate']*100:.2f}% of slots "
+            f"(Top-1 seen: {results['seen_top1_rate']*100:.2f}%)"
+        )
     print_slices(results, item_buckets)
 
 

@@ -5,10 +5,12 @@ import keras
 
 # Re-export split submodules so existing `from hstu_rec.layers import ...` stays backwards-compatible.
 from hstu_rec.encoders import (  # noqa: F401
+    CandidateCategoryBias,
     CompressedItemEmbedding,
     HistoryProfileEncoder,
     ItemMetadataEncoder,
     LastNonPaddingToken,
+    LocalNeighborCrossAttention,
 )
 from hstu_rec.spatial import (  # noqa: F401
     CandidateDistanceBias,

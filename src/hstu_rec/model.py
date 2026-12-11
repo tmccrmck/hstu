@@ -9,10 +9,12 @@ import keras
 import numpy as np
 
 from hstu_rec.encoders import (
+    CandidateCategoryBias,
     CompressedItemEmbedding,
     HistoryProfileEncoder,
     ItemMetadataEncoder,
     LastNonPaddingToken,
+    LocalNeighborCrossAttention,
 )
 from hstu_rec.layers import (
     RelativeBucketedTimeAndPositionBasedBias,
@@ -52,6 +54,9 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         use_spatial_bias: bool = False,
         use_periodic_time: bool = False,
         use_candidate_distance_bias: bool = False,
+        use_candidate_category_bias: bool = False,
+        use_neighbor_context: bool = False,
+        neighbor_context_k: int = 8,
         num_geo_negatives: int = 0,
         geo_loss_weight: float = 0.0,
         semantic_ids=None,
@@ -176,6 +181,37 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             if (use_candidate_distance_bias and has_coords)
             else None
         )
+        has_cat_meta = (
+            item_metadata is not None
+            and "category_ids" in item_metadata
+            and "price_buckets" in item_metadata
+        )
+        self.cand_cat_bias = (
+            CandidateCategoryBias(
+                item_metadata,
+                model_dim=model_dim,
+                name="cand_cat_bias",
+            )
+            if (use_candidate_category_bias and has_cat_meta)
+            else None
+        )
+        self.neighbor_context = (
+            LocalNeighborCrossAttention(
+                item_metadata,
+                model_dim=model_dim,
+                k_neighbors=neighbor_context_k,
+                semantic_ids=semantic_ids,
+                semantic_codebook_size=semantic_codebook_size,
+                name="neighbor_context",
+            )
+            if (
+                use_neighbor_context
+                and has_coords
+                and has_cat_meta
+                and "geo_neighbors" in item_metadata
+            )
+            else None
+        )
         self.time_bias = (
             RelativeBucketedTimeAndPositionBasedBias(num_heads=num_heads, name="time_bias")
             if use_timestamps
@@ -251,6 +287,8 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             self.spatial_bias.build(seq_shape)
         if not self.hstu.built:
             self.hstu.build(seq_shape)
+        if self.neighbor_context is not None and not self.neighbor_context.built:
+            self.neighbor_context.build((*seq_shape, self._model_dim))
         super().build(input_shape)
 
     def ensure_built(self) -> None:
@@ -358,13 +396,16 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             prof = keras.ops.expand_dims(prof, 1) * mask_c  # broadcast to every real position
             action_embeddings = prof if action_embeddings is None else action_embeddings + prof
 
-        return self.hstu(
+        seq_out = self.hstu(
             input_ids,
             padding_mask=padding_mask,
             attention_bias=attention_bias,
             action_embeddings=action_embeddings,
             training=training,
         )
+        if self.neighbor_context is not None:
+            seq_out = self.neighbor_context(seq_out, input_ids)
+        return seq_out
 
     def encode_user(self, inputs, training=False):
         seq_out = self.encode_sequence(inputs, training=training)
@@ -379,6 +420,8 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             / self.temperature
             + keras.ops.expand_dims(self.item_bias, axis=0)
         )
+        if self.cand_cat_bias is not None:
+            logits = logits + keras.ops.cast(self.cand_cat_bias(user_emb), "float32")
         if self.cand_dist_bias is not None:
             logits = logits + keras.ops.cast(
                 self.cand_dist_bias(inputs["input_ids"], user_emb=user_emb), "float32"
@@ -415,6 +458,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 item_probs=self._probs_tensor,
                 anchor_ids=x["input_ids"] if (x is not None and "input_ids" in x) else None,
                 cand_dist_bias=self.cand_dist_bias,
+                cand_cat_bias=self.cand_cat_bias,
                 geo_neighbors=self._geo_neighbors_tensor,
                 num_geo_negatives=self._num_geo_negatives,
                 geo_loss_weight=self._geo_loss_weight,
@@ -475,6 +519,9 @@ def build_model(
     use_spatial_bias: bool = False,
     use_periodic_time: bool = False,
     use_candidate_distance_bias: bool = False,
+    use_candidate_category_bias: bool = False,
+    use_neighbor_context: bool = False,
+    neighbor_context_k: int = 8,
     num_geo_negatives: int = 0,
     geo_loss_weight: float = 0.0,
     steps_per_execution: int = 1,
@@ -521,6 +568,9 @@ def build_model(
         use_spatial_bias=use_spatial_bias,
         use_periodic_time=use_periodic_time,
         use_candidate_distance_bias=use_candidate_distance_bias,
+        use_candidate_category_bias=use_candidate_category_bias,
+        use_neighbor_context=use_neighbor_context,
+        neighbor_context_k=neighbor_context_k,
         num_geo_negatives=num_geo_negatives,
         geo_loss_weight=geo_loss_weight,
         semantic_ids=semantic_ids,
@@ -628,6 +678,9 @@ def build_model_from_config(
         use_spatial_bias=config.model.use_spatial_bias,
         use_periodic_time=config.model.use_periodic_time,
         use_candidate_distance_bias=config.model.use_candidate_distance_bias,
+        use_candidate_category_bias=config.model.use_candidate_category_bias,
+        use_neighbor_context=config.model.use_neighbor_context,
+        neighbor_context_k=config.model.neighbor_context_k,
         num_geo_negatives=0 if for_eval else config.training.num_geo_negatives,
         geo_loss_weight=0.0 if for_eval else config.training.geo_loss_weight,
         steps_per_execution=1 if for_eval else config.training.steps_per_execution,

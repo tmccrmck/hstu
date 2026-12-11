@@ -389,3 +389,249 @@ class CompressedItemEmbedding(_TrainableOnlySerializationMixin, keras.layers.Lay
             return self.chunk(0, n)
         chunks = [self.chunk(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
         return keras.ops.concatenate(chunks, axis=0)
+
+
+class CandidateCategoryBias(_TrainableOnlySerializationMixin, keras.layers.Layer):
+    """User-conditioned low-rank category + price-tier candidate logit bias (float32).
+
+    Direct analogue of :class:`CandidateDistanceBias` for place type / intent:
+    computes ``u_cat(user_emb) · cat_emb[cat(cand)] + u_price(user_emb) · price_emb[price(cand)]``
+    with zero-initialized user projections so training begins identically at the base model.
+    Low-rank ``cat_dim=64`` keeps training memory O(N * 64) instead of O(N * num_categories)
+    and lets related Google Maps categories share structure.
+    """
+
+    def __init__(
+        self,
+        meta: dict,
+        model_dim: int,
+        cat_dim: int = 64,
+        price_dim: int = 16,
+        **kwargs,
+    ):
+        kwargs.setdefault("dtype", "float32")
+        super().__init__(**kwargs)
+        self._num_categories = int(meta["num_categories"])
+        self._num_price_buckets = int(meta["num_price_buckets"])
+        self._cat_dim = int(cat_dim)
+        self._price_dim = int(price_dim)
+
+        self._cat_ids = add_static_table(self, "cand_cat_ids", meta["category_ids"], dtype="int32")
+        self._price_buckets = add_static_table(
+            self, "cand_price_buckets", meta["price_buckets"], dtype="int32"
+        )
+        init = keras.initializers.RandomNormal(mean=0.0, stddev=0.05)
+        self._cat_w = self.add_weight(
+            shape=(self._num_categories, self._cat_dim),
+            initializer=init,
+            trainable=True,
+            dtype="float32",
+            name="cand_cat_w",
+        )
+        self._price_w = self.add_weight(
+            shape=(self._num_price_buckets, self._price_dim),
+            initializer=init,
+            trainable=True,
+            dtype="float32",
+            name="cand_price_w",
+        )
+        self._user_cat_proj = keras.layers.Dense(
+            self._cat_dim,
+            use_bias=False,
+            kernel_initializer="zeros",
+            dtype="float32",
+            name="user_cat_proj",
+        )
+        self._user_cat_proj.build((None, model_dim))
+        self._user_price_proj = keras.layers.Dense(
+            self._price_dim,
+            use_bias=False,
+            kernel_initializer="zeros",
+            dtype="float32",
+            name="user_price_proj",
+        )
+        self._user_price_proj.build((None, model_dim))
+        self.built = True
+
+    def precompute_user_vecs(self, user_emb):
+        """Return ``(u_cat (N, cat_dim), u_price (N, price_dim))`` in float32."""
+        u = keras.ops.cast(user_emb, "float32")
+        return self._user_cat_proj(u), self._user_price_proj(u)
+
+    def _masked_table(self, w):
+        zero_row = keras.ops.zeros((1, w.shape[-1]), dtype="float32")
+        return keras.ops.concatenate([zero_row, w[1:]], axis=0)
+
+    def score_pairs(self, target_ids, user_vecs):
+        u_cat, u_price = user_vecs
+        cat_w = self._masked_table(self._cat_w)
+        price_w = self._masked_table(self._price_w)
+        tc = keras.ops.take(cat_w, keras.ops.take(self._cat_ids, target_ids, axis=0), axis=0)
+        tp = keras.ops.take(price_w, keras.ops.take(self._price_buckets, target_ids, axis=0), axis=0)
+        score = keras.ops.sum(u_cat * tc, axis=-1) + keras.ops.sum(u_price * tp, axis=-1)
+        return keras.ops.expand_dims(score, axis=-1)
+
+    def score_matrix(self, cand_ids, user_vecs):
+        u_cat, u_price = user_vecs
+        cat_w = self._masked_table(self._cat_w)
+        price_w = self._masked_table(self._price_w)
+        cc = keras.ops.take(cat_w, keras.ops.take(self._cat_ids, cand_ids, axis=0), axis=0)
+        cp = keras.ops.take(price_w, keras.ops.take(self._price_buckets, cand_ids, axis=0), axis=0)
+        return keras.ops.matmul(u_cat, keras.ops.transpose(cc)) + keras.ops.matmul(
+            u_price, keras.ops.transpose(cp)
+        )
+
+    def score_per_pos(self, cand_ids_2d, user_vecs):
+        u_cat, u_price = user_vecs
+        cat_w = self._masked_table(self._cat_w)
+        price_w = self._masked_table(self._price_w)
+        cc = keras.ops.take(cat_w, keras.ops.take(self._cat_ids, cand_ids_2d, axis=0), axis=0)
+        cp = keras.ops.take(price_w, keras.ops.take(self._price_buckets, cand_ids_2d, axis=0), axis=0)
+        return keras.ops.sum(keras.ops.expand_dims(u_cat, 1) * cc, axis=-1) + keras.ops.sum(
+            keras.ops.expand_dims(u_price, 1) * cp, axis=-1
+        )
+
+    def call(self, user_emb):
+        """Score all ``V+1`` catalogue items in O(B * C + B * V) gather."""
+        u_cat, u_price = self.precompute_user_vecs(user_emb)
+        cat_scores = keras.ops.matmul(u_cat, keras.ops.transpose(self._masked_table(self._cat_w)))
+        price_scores = keras.ops.matmul(
+            u_price, keras.ops.transpose(self._masked_table(self._price_w))
+        )
+        return keras.ops.take(cat_scores, self._cat_ids, axis=1) + keras.ops.take(
+            price_scores, self._price_buckets, axis=1
+        )
+
+
+class LocalNeighborCrossAttention(_TrainableOnlySerializationMixin, keras.layers.Layer):
+    """OneLoc-inspired lightweight cross-attention over each visited POI's K nearest neighbors.
+
+    For each sequence position ``t``, attends from the HSTU hidden state ``h_t`` over the
+    ``k_neighbors`` geographically closest POIs from ``geo_neighbors`` (using their category,
+    price, Semantic IDs, and log-bucketed distance to the anchor), then merges the context
+    via a zero-initialized residual projection so training starts identically at the base model.
+    """
+
+    def __init__(
+        self,
+        meta: dict,
+        model_dim: int,
+        k_neighbors: int = 8,
+        attn_dim: int = 64,
+        semantic_ids=None,
+        semantic_codebook_size: int = 256,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        geo_nbrs = np.asarray(meta["geo_neighbors"], dtype=np.int32)
+        self._k = min(int(k_neighbors), int(geo_nbrs.shape[1]))
+        self._attn_dim = int(attn_dim)
+        self._model_dim = int(model_dim)
+        self._has_sem = semantic_ids is not None
+
+        nbr_sub = geo_nbrs[:, : self._k].copy()
+        nbr_sub[0] = 0
+        self._nbr_ids = add_static_table(self, "local_nbr_ids", nbr_sub, dtype="int32")
+        self._cat_ids = add_static_table(self, "local_cat_ids", meta["category_ids"], dtype="int32")
+        self._price_buckets = add_static_table(
+            self, "local_price_buckets", meta["price_buckets"], dtype="int32"
+        )
+
+        # Precompute integer log2 distance buckets (1..32, 0=invalid) from anchor to each neighbor
+        lats = np.asarray(meta["latitudes"], dtype=np.float64) * (np.pi / 180.0)
+        lons = np.asarray(meta["longitudes"], dtype=np.float64) * (np.pi / 180.0)
+        cos_lat = np.cos(lats)
+        pts = np.stack([cos_lat * np.cos(lons), cos_lat * np.sin(lons), np.sin(lats)], axis=-1).astype(
+            np.float32
+        )
+        valid_pt = (lats != 0.0) | (lons != 0.0)
+        n_items = len(lats)
+        dist_buckets = np.zeros((n_items, self._k), dtype=np.int32)
+        chunk = 200_000
+        for s in range(1, n_items, chunk):
+            e = min(s + chunk, n_items)
+            nb = nbr_sub[s:e]  # (C, K)
+            diff = pts[s:e, None, :] - pts[nb]
+            d_km = 6371.0 * np.sqrt(np.maximum(np.sum(diff * diff, axis=-1), 0.0))
+            b = np.clip(np.floor(np.log2(1.0 + d_km * 10.0)) + 1.0, 1.0, 32.0).astype(np.int32)
+            ok = (nb > 0) & valid_pt[s:e, None] & valid_pt[nb]
+            dist_buckets[s:e] = np.where(ok, b, 0)
+        self._nbr_dist_buckets = add_static_table(
+            self, "local_nbr_dist_buckets", dist_buckets, dtype="int32"
+        )
+
+        self.cat_emb = keras.layers.Embedding(int(meta["num_categories"]), 24, name="nbr_cat_emb")
+        self.price_emb = keras.layers.Embedding(int(meta["num_price_buckets"]), 8, name="nbr_price_emb")
+        self.dist_emb = keras.layers.Embedding(33, 8, name="nbr_dist_emb")
+        feat_dim = 24 + 8 + 8
+        if self._has_sem:
+            sem_arr = np.asarray(semantic_ids, dtype=np.int32)
+            self._l2_codes = add_static_table(self, "local_sem_l2", sem_arr[:, 1], dtype="int32")
+            self.sem_emb = keras.layers.Embedding(int(semantic_codebook_size) + 1, 16, name="nbr_sem_emb")
+            feat_dim += 16
+
+        self.q_proj = keras.layers.Dense(self._attn_dim, use_bias=False, name="nbr_q_proj")
+        self.k_proj = keras.layers.Dense(self._attn_dim, use_bias=False, name="nbr_k_proj")
+        self.v_proj = keras.layers.Dense(self._attn_dim, use_bias=False, name="nbr_v_proj")
+        self.loc_gate = keras.layers.Dense(
+            self._attn_dim,
+            activation="sigmoid",
+            bias_initializer="zeros",
+            name="nbr_loc_gate",
+        )
+        # Zero-init output projection so layer starts as exact identity (h + 0)
+        self.out_proj = keras.layers.Dense(
+            self._model_dim,
+            use_bias=False,
+            kernel_initializer="zeros",
+            name="nbr_out_proj",
+        )
+        self._feat_dim = feat_dim
+
+    def build(self, input_shape):
+        # input_shape is seq_out shape: (B, L, D)
+        nbr_shape = (input_shape[0], input_shape[1], self._k)
+        self.cat_emb.build(nbr_shape)
+        self.price_emb.build(nbr_shape)
+        self.dist_emb.build(nbr_shape)
+        if self._has_sem:
+            self.sem_emb.build(nbr_shape)
+        self.q_proj.build(input_shape)
+        self.k_proj.build((*nbr_shape, self._feat_dim))
+        self.v_proj.build((*nbr_shape, self._feat_dim))
+        self.loc_gate.build((*input_shape[:-1], self._model_dim + self._attn_dim))
+        self.out_proj.build((*input_shape[:-1], self._attn_dim))
+        super().build(input_shape)
+
+    def call(self, seq_out, input_ids):
+        nbr_ids = keras.ops.take(self._nbr_ids, input_ids, axis=0)              # (B, L, K)
+        nbr_dist = keras.ops.take(self._nbr_dist_buckets, input_ids, axis=0)    # (B, L, K)
+        parts = [
+            self.cat_emb(keras.ops.take(self._cat_ids, nbr_ids, axis=0)),
+            self.price_emb(keras.ops.take(self._price_buckets, nbr_ids, axis=0)),
+            self.dist_emb(nbr_dist),
+        ]
+        if self._has_sem:
+            parts.append(self.sem_emb(keras.ops.take(self._l2_codes, nbr_ids, axis=0)))
+        nbr_feat = keras.ops.cast(keras.ops.concatenate(parts, axis=-1), self.compute_dtype)
+
+        q = self.q_proj(seq_out)                                                # (B, L, A)
+        k = self.k_proj(nbr_feat)                                               # (B, L, K, A)
+        v = self.v_proj(nbr_feat)                                               # (B, L, K, A)
+
+        scale = keras.ops.cast(self._attn_dim ** -0.5, "float32")
+        scores = (
+            keras.ops.einsum("bla,blka->blk", keras.ops.cast(q, "float32"), keras.ops.cast(k, "float32"))
+            * scale
+        )
+        valid_nbr = keras.ops.not_equal(nbr_ids, 0)
+        scores = keras.ops.where(valid_nbr, scores, keras.ops.full_like(scores, -1e9))
+        attn = keras.ops.cast(keras.ops.softmax(scores, axis=-1), self.compute_dtype)
+        attn = attn * keras.ops.cast(valid_nbr, self.compute_dtype)
+        ctx = keras.ops.einsum("blk,blka->bla", attn, v)                        # (B, L, A)
+
+        # OneLoc-style location gate modulating neighbor context by user state
+        gate = self.loc_gate(keras.ops.concatenate([seq_out, ctx], axis=-1))
+        delta = self.out_proj(gate * ctx)
+        seq_valid = keras.ops.cast(keras.ops.not_equal(input_ids, 0), seq_out.dtype)
+        return seq_out + delta * keras.ops.expand_dims(seq_valid, axis=-1)

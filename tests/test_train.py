@@ -540,3 +540,66 @@ def test_compressed_item_embedding_modes_train_and_eval(mode, tmp_path):
     model2.load_weights(w_path)
     logits_after = np.asarray(model2(x, training=False))
     np.testing.assert_allclose(logits_after, logits_before, atol=1e-5)
+
+
+@pytest.mark.slow
+def test_candidate_category_bias_and_neighbor_context_zero_init_and_roundtrip(tmp_path):
+    """CandidateCategoryBias & LocalNeighborCrossAttention start at exact identity and roundtrip."""
+    import numpy as np
+    from hstu_rec.encoders import CandidateCategoryBias, LocalNeighborCrossAttention
+    from hstu_rec.model import build_model
+
+    rng = np.random.default_rng(99)
+    V = 32
+    meta = {
+        "category_ids": rng.integers(1, 6, size=(V + 1,), dtype=np.int32),
+        "brand_ids": rng.integers(1, 6, size=(V + 1,), dtype=np.int32),
+        "price_buckets": rng.integers(1, 4, size=(V + 1,), dtype=np.int32),
+        "latitudes": rng.uniform(40.5, 41.0, size=(V + 1,)).astype(np.float32),
+        "longitudes": rng.uniform(-74.2, -73.7, size=(V + 1,)).astype(np.float32),
+        "geo_neighbors": rng.integers(1, V + 1, size=(V + 1, 8), dtype=np.int32),
+        "num_categories": 6,
+        "num_brands": 6,
+        "num_price_buckets": 4,
+    }
+    sids = np.zeros((V + 1, 3), dtype=np.int32)
+    sids[1:] = rng.integers(1, 9, size=(V, 3), dtype=np.int32)
+
+    # Zero-init checks
+    ccb = CandidateCategoryBias(meta, model_dim=32)
+    u = rng.normal(size=(4, 32)).astype(np.float32)
+    np.testing.assert_allclose(np.asarray(ccb(u)), 0.0, atol=1e-6)
+
+    lnc = LocalNeighborCrossAttention(meta, model_dim=32, k_neighbors=4, semantic_ids=sids, semantic_codebook_size=8)
+    seq_h = rng.normal(size=(4, 6, 32)).astype(np.float32)
+    seq_ids = rng.integers(1, V + 1, size=(4, 6), dtype=np.int32)
+    np.testing.assert_allclose(np.asarray(lnc(seq_h, seq_ids)), seq_h, atol=1e-6)
+
+    # End-to-end fit + save + reload
+    model = build_model(
+        vocab_size=V, max_sequence_length=6, model_dim=32, num_heads=4, num_layers=1,
+        dropout=0.0, learning_rate=1e-3, num_sampled=8, item_metadata=meta,
+        use_candidate_distance_bias=True, use_candidate_category_bias=True,
+        use_neighbor_context=True, neighbor_context_k=4,
+        semantic_ids=sids, semantic_codebook_size=8,
+        item_embedding_mode="low_rank", item_embedding_dim=8,
+    )
+    x = {"input_ids": seq_ids}
+    y = rng.integers(1, V + 1, size=(4, 6), dtype=np.int32)
+    hist = model.fit(x, y, batch_size=2, epochs=1, verbose=0)
+    assert np.isfinite(float(hist.history["loss"][0]))
+    w_path = tmp_path / "local_rank.weights.h5"
+    model.save_weights(w_path)
+    logits_before = np.asarray(model(x, training=False))
+
+    model2 = build_model(
+        vocab_size=V, max_sequence_length=6, model_dim=32, num_heads=4, num_layers=1,
+        dropout=0.0, learning_rate=1e-3, num_sampled=8, item_metadata=meta,
+        use_candidate_distance_bias=True, use_candidate_category_bias=True,
+        use_neighbor_context=True, neighbor_context_k=4,
+        semantic_ids=sids, semantic_codebook_size=8,
+        item_embedding_mode="low_rank", item_embedding_dim=8,
+    )
+    model2.ensure_built()
+    model2.load_weights(w_path)
+    np.testing.assert_allclose(np.asarray(model2(x, training=False)), logits_before, atol=1e-5)
