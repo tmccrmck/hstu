@@ -164,6 +164,12 @@ def load_item_metadata(data_dir: str | Path) -> dict[str, np.ndarray | int]:
         out["longitudes"] = data["longitudes"]
     if "geo_neighbors" in data:
         out["geo_neighbors"] = data["geo_neighbors"]
+    if "multi_category_ids" in data:
+        out["multi_category_ids"] = data["multi_category_ids"]
+    if "avg_ratings" in data:
+        out["avg_ratings"] = data["avg_ratings"]
+    if "num_reviews" in data:
+        out["num_reviews"] = data["num_reviews"]
     return out
 
 

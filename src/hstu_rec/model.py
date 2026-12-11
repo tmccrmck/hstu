@@ -15,6 +15,7 @@ from hstu_rec.encoders import (
     ItemMetadataEncoder,
     LastNonPaddingToken,
     LocalNeighborCrossAttention,
+    TargetTimeConditioner,
 )
 from hstu_rec.layers import (
     RelativeBucketedTimeAndPositionBasedBias,
@@ -69,6 +70,8 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         item_embedding_dim: int = 32,
         item_hash_buckets: int = 131_072,
         item_embedding_semantic_ids=None,
+        use_target_time: bool = False,
+        use_rich_metadata: bool = False,
         **kwargs,
     ):
         super().__init__(name="hstu_rec", **kwargs)
@@ -106,6 +109,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 semantic_ids=semantic_ids,
                 semantic_codebook_size=semantic_codebook_size,
                 gated=use_gated_fusion,
+                use_rich_metadata=use_rich_metadata,
                 name="item_metadata",
             )
             if (
@@ -217,6 +221,15 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             if use_timestamps
             else None
         )
+        self.target_time = (
+            TargetTimeConditioner(
+                model_dim=model_dim,
+                longitudes=item_metadata["longitudes"] if has_coords else None,
+                name="target_time",
+            )
+            if use_target_time
+            else None
+        )
 
         if item_embedding_mode == "flat":
             item_emb_layer = None
@@ -289,6 +302,8 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             self.hstu.build(seq_shape)
         if self.neighbor_context is not None and not self.neighbor_context.built:
             self.neighbor_context.build((*seq_shape, self._model_dim))
+        if self.target_time is not None and not self.target_time.built:
+            self.target_time.build((*seq_shape, self._model_dim))
         super().build(input_shape)
 
     def ensure_built(self) -> None:
@@ -303,8 +318,10 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         # Under a distribution, the batch dim must divide evenly across devices.
         bs = len(keras.distribution.list_devices()) if keras.distribution.distribution() is not None else 1
         dummy = {"input_ids": np.zeros((bs, L), dtype=np.int32)}
-        if self.time_bias is not None or self.hour_embedding is not None:
+        if self.time_bias is not None or self.hour_embedding is not None or self.target_time is not None:
             dummy["timestamps"] = np.zeros((bs, L), dtype=np.int32)
+        if self.target_time is not None:
+            dummy["target_timestamps"] = np.zeros((bs, L), dtype=np.int32)
         if self.rating_embedding is not None:
             dummy["ratings"] = np.zeros((bs, L), dtype=np.int32)
         if self.history_profile is not None:
@@ -409,7 +426,26 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
 
     def encode_user(self, inputs, training=False):
         seq_out = self.encode_sequence(inputs, training=training)
-        return l2_normalize(self.last_token(seq_out, inputs["input_ids"]))
+        last_h = self.last_token(seq_out, inputs["input_ids"])
+        if self.target_time is not None and "target_timestamps" in inputs and "timestamps" in inputs:
+            input_ids = inputs["input_ids"]
+            mask = keras.ops.not_equal(input_ids, 0)
+            seq_len = keras.ops.shape(input_ids)[1]
+            pos = keras.ops.arange(seq_len, dtype="int32")
+            last_idx = keras.ops.argmax(
+                keras.ops.where(mask, pos, keras.ops.full_like(pos, -1)), axis=1
+            )
+            gather_idx = keras.ops.expand_dims(last_idx, axis=-1)
+            last_id = keras.ops.squeeze(keras.ops.take_along_axis(input_ids, gather_idx, axis=1), axis=1)
+            last_ts = keras.ops.squeeze(
+                keras.ops.take_along_axis(keras.ops.cast(inputs["timestamps"], "int32"), gather_idx, axis=1),
+                axis=1,
+            )
+            tgt_ts = inputs["target_timestamps"]
+            if len(tgt_ts.shape) == 2:
+                tgt_ts = keras.ops.squeeze(keras.ops.take_along_axis(tgt_ts, gather_idx, axis=1), axis=1)
+            last_h = self.target_time(last_h, tgt_ts, last_ts, last_id)
+        return l2_normalize(last_h)
 
     def score_with_table(self, inputs, norm_table, user_emb=None):
         if user_emb is None:
@@ -432,7 +468,12 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
 
     def call(self, inputs, training=False):
         if training:
-            return l2_normalize(self.encode_sequence(inputs, training=True))
+            seq_out = self.encode_sequence(inputs, training=True)
+            if self.target_time is not None and "target_timestamps" in inputs and "timestamps" in inputs:
+                seq_out = self.target_time(
+                    seq_out, inputs["target_timestamps"], inputs["timestamps"], inputs["input_ids"]
+                )
+            return l2_normalize(seq_out)
 
         user_emb = self.encode_user(inputs, training=False)
         norm_table = (
@@ -535,6 +576,9 @@ def build_model(
     item_embedding_dim: int = 32,
     item_hash_buckets: int = 131_072,
     item_embedding_semantic_ids=None,
+    use_target_time: bool = False,
+    use_rich_metadata: bool = False,
+    exclude_emb_weight_decay: bool = False,
 ) -> HSTURecommender:
     """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
     if train_steps is not None and train_steps > 0:
@@ -583,9 +627,14 @@ def build_model(
         item_embedding_dim=item_embedding_dim,
         item_hash_buckets=item_hash_buckets,
         item_embedding_semantic_ids=item_embedding_semantic_ids,
+        use_target_time=use_target_time,
+        use_rich_metadata=use_rich_metadata,
     )
+    optimizer = keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2)
+    if exclude_emb_weight_decay:
+        optimizer.exclude_from_weight_decay(var_names=["emb", "bias", "log_temperature"])
     model.compile(
-        optimizer=keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2),
+        optimizer=optimizer,
         steps_per_execution=steps_per_execution,
     )
     return model
@@ -694,6 +743,9 @@ def build_model_from_config(
         item_embedding_dim=config.model.item_embedding_dim,
         item_hash_buckets=config.model.item_hash_buckets,
         item_embedding_semantic_ids=sid_arr if config.model.item_embedding_mode == "sid_hybrid" else None,
+        use_target_time=config.model.use_target_time,
+        use_rich_metadata=config.model.use_rich_metadata,
+        exclude_emb_weight_decay=config.model.exclude_emb_weight_decay,
     )
 
     if weights_path is not None:

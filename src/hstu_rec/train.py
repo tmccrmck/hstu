@@ -93,11 +93,10 @@ def main(
     total_epochs = max(1, config.training.train_steps // config.training.steps_per_loop)
     epochs = min(total_epochs, max_epochs) if max_epochs is not None else total_epochs
 
-    # For large catalogues (>500k POIs) on JAX, evaluate validation once per epoch via
-    # chunked precomputed-table scoring (0 KB MLIR capture, builds the full item table
-    # once per epoch instead of once per validation batch, freeing VRAM after val).
+    # For large catalogues (>500k POIs) or exclude-seen checkpointing on JAX, evaluate
+    # validation once per epoch via chunked precomputed-table scoring (0 KB MLIR capture).
     use_fast_val = (
-        model._vocab_size > 500_000
+        (model._vocab_size > 500_000 or config.training.eval_exclude_seen)
         and keras.backend.backend() == "jax"
         and config.training.steps_per_eval > 0
     )
@@ -105,6 +104,8 @@ def main(
     if use_fast_val:
         import time
         from hstu_rec.evaluate import _evaluate_with_precomputed_table
+
+        use_no_seen = bool(config.training.eval_exclude_seen)
 
         class _PrecomputedValCallback(keras.callbacks.Callback):
             def on_epoch_end(self, epoch, logs=None):
@@ -114,11 +115,15 @@ def main(
                 )
                 dt = time.perf_counter() - t0
                 if logs is not None:
-                    logs["val_hr_at_10"] = res["hr@10"]
-                    logs["val_ndcg_at_10"] = res["ndcg@10"]
+                    logs["val_hr_at_10"] = res["hr@10_no_seen"] if use_no_seen else res["hr@10"]
+                    logs["val_ndcg_at_10"] = res["ndcg@10_no_seen"] if use_no_seen else res["ndcg@10"]
+                    logs["val_hr_at_10_raw"] = res["hr@10"]
+                    logs["val_ndcg_at_10_raw"] = res["ndcg@10"]
                 print(
                     f"Epoch {epoch + 1}/{epochs} fast val ({res['n_users']:,} users, {dt:.1f}s): "
-                    f"val_hr_at_10={res['hr@10']:.4f}  val_ndcg_at_10={res['ndcg@10']:.4f}",
+                    f"raw hr={res['hr@10']:.4f} ndcg={res['ndcg@10']:.4f} | "
+                    f"no_seen hr={res['hr@10_no_seen']:.4f} ndcg={res['ndcg@10_no_seen']:.4f} "
+                    f"(seen_top1={res['seen_top1_rate']*100:.1f}%)",
                     flush=True,
                 )
 

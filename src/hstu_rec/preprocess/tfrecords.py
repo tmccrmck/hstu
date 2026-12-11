@@ -54,23 +54,33 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
     import tensorflow as tf  # lazy import — keeps module importable without TF on PATH
 
     def _make_eval_example(
-        input_ids: list[int], timestamps: list[int], ratings: list[int], target_id: int
+        input_ids: list[int],
+        timestamps: list[int],
+        ratings: list[int],
+        target_id: int,
+        target_timestamp: int,
     ) -> tf.train.Example:
         return tf.train.Example(features=tf.train.Features(feature={
-            "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
-            "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
-            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
-            "target_id":  tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
+            "input_ids":        tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
+            "timestamps":       tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":          tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
+            "target_id":        tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
+            "target_timestamp": tf.train.Feature(int64_list=tf.train.Int64List(value=[target_timestamp])),
         }))
 
     def _make_train_example(
-        input_ids: list[int], timestamps: list[int], ratings: list[int], target_ids: list[int]
+        input_ids: list[int],
+        timestamps: list[int],
+        ratings: list[int],
+        target_ids: list[int],
+        target_timestamps: list[int],
     ) -> tf.train.Example:
         return tf.train.Example(features=tf.train.Features(feature={
-            "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
-            "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
-            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
-            "target_ids": tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
+            "input_ids":         tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
+            "timestamps":        tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":           tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
+            "target_ids":        tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
+            "target_timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=target_timestamps)),
         }))
 
     out = Path(output_dir)
@@ -109,6 +119,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
                     _pad_left(ts[:-1],  max_seq_len),
                     _pad_left(rat[:-1], max_seq_len),
                     seq[-1],
+                    ts[-1],
                 ).SerializeToString()
             )
             val_writer.write(
@@ -117,6 +128,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
                     _pad_left(ts[:-2],  max_seq_len),
                     _pad_left(rat[:-2], max_seq_len),
                     seq[-2],
+                    ts[-2],
                 ).SerializeToString()
             )
             # Autoregressive training sequence: seq[:-2] has len >= 3 under 5-core
@@ -132,6 +144,7 @@ def write_tfrecords(df: pd.DataFrame, max_seq_len: int, output_dir: str | Path) 
                         _pad_left(train_ts[:-1],  max_seq_len),
                         _pad_left(train_rat[:-1], max_seq_len),
                         _pad_left(train_seq[1:],  max_seq_len),
+                        _pad_left(train_ts[1:],   max_seq_len),
                     ).SerializeToString()
                 )
                 n_train_examples += 1
@@ -185,23 +198,25 @@ def write_tfrecords_from_arrays(
     import numpy as np
     import tensorflow as tf  # lazy import
 
-    def _make_eval_example(input_ids, timestamps, ratings, target_id, old_ids=None):
+    def _make_eval_example(input_ids, timestamps, ratings, target_id, target_timestamp, old_ids=None):
         feats = {
-            "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
-            "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
-            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
-            "target_id":  tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
+            "input_ids":        tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
+            "timestamps":       tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":          tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
+            "target_id":        tf.train.Feature(int64_list=tf.train.Int64List(value=[target_id])),
+            "target_timestamp": tf.train.Feature(int64_list=tf.train.Int64List(value=[target_timestamp])),
         }
         if old_ids is not None:
             feats["old_ids"] = tf.train.Feature(int64_list=tf.train.Int64List(value=old_ids))
         return tf.train.Example(features=tf.train.Features(feature=feats))
 
-    def _make_train_example(input_ids, timestamps, ratings, target_ids, old_ids=None):
+    def _make_train_example(input_ids, timestamps, ratings, target_ids, target_timestamps, old_ids=None):
         feats = {
-            "input_ids":  tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
-            "timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
-            "ratings":    tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
-            "target_ids": tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
+            "input_ids":         tf.train.Feature(int64_list=tf.train.Int64List(value=input_ids)),
+            "timestamps":        tf.train.Feature(int64_list=tf.train.Int64List(value=timestamps)),
+            "ratings":           tf.train.Feature(int64_list=tf.train.Int64List(value=ratings)),
+            "target_ids":        tf.train.Feature(int64_list=tf.train.Int64List(value=target_ids)),
+            "target_timestamps": tf.train.Feature(int64_list=tf.train.Int64List(value=target_timestamps)),
         }
         if old_ids is not None:
             feats["old_ids"] = tf.train.Feature(int64_list=tf.train.Int64List(value=old_ids))
@@ -268,7 +283,6 @@ def write_tfrecords_from_arrays(
     writer_opts = tf.io.TFRecordOptions(compression_type=compression) if compression else None
     train_counts = np.zeros(vocab_size + 1, dtype=np.float64)
     n_train_examples = 0
-    n_train_examples = 0
     if num_train_shards <= 1:
         train_writers = [tf.io.TFRecordWriter(str(out / "train.tfrecord"), options=writer_opts)]
     else:
@@ -294,6 +308,7 @@ def write_tfrecords_from_arrays(
                     _pad_left(ts[:-1], max_seq_len),
                     _pad_left(rat[:-1], max_seq_len),
                     seq[-1],
+                    ts[-1],
                     _old(test_in[: max(0, len(test_in) - max_seq_len)]),
                 ).SerializeToString()
             )
@@ -304,6 +319,7 @@ def write_tfrecords_from_arrays(
                     _pad_left(ts[:-2], max_seq_len),
                     _pad_left(rat[:-2], max_seq_len),
                     seq[-2],
+                    ts[-2],
                     _old(val_in[: max(0, len(val_in) - max_seq_len)]),
                 ).SerializeToString()
             )
@@ -320,6 +336,7 @@ def write_tfrecords_from_arrays(
                         _pad_left(w_ts[:-1], max_seq_len),
                         _pad_left(w_rat[:-1], max_seq_len),
                         _pad_left(w_seq[1:], max_seq_len),
+                        _pad_left(w_ts[1:], max_seq_len),
                         _old(train_seq[:ws]),
                     ).SerializeToString()
                 )

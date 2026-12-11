@@ -50,6 +50,9 @@ class ModelConfig:
     item_embedding_mode: str = "flat"  # flat | low_rank | sid_hybrid (Track A3 compression)
     item_embedding_dim: int = 32  # inner rank for low_rank or per-table dim for sid_hybrid
     item_hash_buckets: int = 131072  # hash buckets per residual table for sid_hybrid
+    use_target_time: bool = False  # post-HSTU query-time conditioning (hour, dow, delta since last)
+    use_rich_metadata: bool = False  # top-3 multi-category pooling + explicit avg_rating & log(reviews)
+    exclude_emb_weight_decay: bool = False  # exclude embedding/bias tables from AdamW weight decay
 
 
 @dataclasses.dataclass
@@ -67,6 +70,7 @@ class TrainingConfig:
     steps_per_execution: int = 1
     eval_batch_size: int | None = None
     shard_embeddings: bool = False
+    eval_exclude_seen: bool = False  # checkpoint fast val on exclude-seen NDCG@10 (0%-repeat datasets)
 
 
 @dataclasses.dataclass
@@ -91,6 +95,7 @@ class TFRecordDataFactory:
     drop_remainder: bool | None = None
     compression_type: str = ""
     history_profile_len: int = 0
+    include_target_time: bool = False
 
     def make(self) -> "tf.data.Dataset":
         import tensorflow as tf  # lazy import
@@ -125,6 +130,7 @@ class TFRecordDataFactory:
             self.max_sequence_length,
             is_training=self.is_training,
             history_profile_len=self.history_profile_len,
+            include_target_time=self.include_target_time,
         )
         return (
             ds.batch(self.batch_size, drop_remainder=drop_rem)
@@ -134,12 +140,17 @@ class TFRecordDataFactory:
 
 
 def parse_tfrecord_batch_fn(
-    max_sequence_length: int, is_training: bool = False, history_profile_len: int = 0
+    max_sequence_length: int,
+    is_training: bool = False,
+    history_profile_len: int = 0,
+    include_target_time: bool = False,
 ) -> Callable:
     """Return a function that vector-deserialises a batch of TFRecord examples.
 
     ``history_profile_len > 0`` also parses ``old_ids``: the most recent visits *before*
     the example's input window (left-padded with 0), used for long-term history profiles.
+    ``include_target_time=True`` also parses ``target_timestamps`` (train) or ``target_timestamp``
+    (eval) with zero defaults for backwards compatibility with older TFRecords.
     """
     import tensorflow as tf  # lazy import
 
@@ -153,6 +164,15 @@ def parse_tfrecord_batch_fn(
     }
     if history_profile_len > 0:
         feature_spec["old_ids"] = tf.io.FixedLenFeature([history_profile_len], tf.int64)
+    if include_target_time:
+        if is_training:
+            feature_spec["target_timestamps"] = tf.io.FixedLenFeature(
+                [max_sequence_length], tf.int64, default_value=[0] * max_sequence_length
+            )
+        else:
+            feature_spec["target_timestamp"] = tf.io.FixedLenFeature(
+                [1], tf.int64, default_value=[0]
+            )
 
     def _parse_batch(serialized_batch: "tf.Tensor"):
         parsed = tf.io.parse_example(serialized_batch, feature_spec)
@@ -166,6 +186,11 @@ def parse_tfrecord_batch_fn(
         x = {"input_ids": input_ids, "timestamps": timestamps, "ratings": ratings}
         if history_profile_len > 0:
             x["old_ids"] = tf.cast(parsed["old_ids"], tf.int32)
+        if include_target_time:
+            if is_training:
+                x["target_timestamps"] = tf.cast(parsed["target_timestamps"], tf.int32)
+            else:
+                x["target_timestamps"] = tf.cast(tf.squeeze(parsed["target_timestamp"], axis=-1), tf.int32)
         return x, target
 
     return _parse_batch
@@ -234,6 +259,7 @@ def make_data_factory(config: Config, data_dir: str, split: str) -> TFRecordData
         is_training=(split == "train"),
         compression_type=config.dataset.tfrecord_compression,
         history_profile_len=config.dataset.history_profile_len,
+        include_target_time=config.model.use_target_time,
     )
 
 

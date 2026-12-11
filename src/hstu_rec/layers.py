@@ -11,6 +11,7 @@ from hstu_rec.encoders import (  # noqa: F401
     ItemMetadataEncoder,
     LastNonPaddingToken,
     LocalNeighborCrossAttention,
+    TargetTimeConditioner,
 )
 from hstu_rec.spatial import (  # noqa: F401
     CandidateDistanceBias,

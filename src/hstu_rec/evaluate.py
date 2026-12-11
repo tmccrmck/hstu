@@ -44,7 +44,7 @@ def _precompute_norm_table_chunked(model, chunk_size: int = 262_144):
 
 def _evaluate_with_precomputed_table(
     model, test_ds, steps: int | None = None, k: int = 10, chunk_size: int = 262_144,
-    item_buckets=None,
+    item_buckets=None, exclude_seen_slices: bool = False,
 ) -> dict:
     """Fast JAX eval (single-device, DataParallel, and ModelParallel) with 0 GB MLIR capture.
 
@@ -156,13 +156,15 @@ def _evaluate_with_precomputed_table(
         total_seen_frac += float(s_frac.sum())
         total_users += int(y_real.shape[0])
 
+        s_hits = m_hits if exclude_seen_slices else hits
+        s_gains = m_gains if exclude_seen_slices else gains
         lb = length_buckets(np.count_nonzero(input_ids_real, axis=1))
         for b_idx, b_name in len_names.items():
-            acc.add(b_name, hits, gains, lb == b_idx)
+            acc.add(b_name, s_hits, s_gains, lb == b_idx)
         if buckets_np is not None:
             pb = buckets_np[y_real]
             for b_idx, b_name in POPULARITY_NAMES.items():
-                acc.add(f"item {b_name}", hits, gains, pb == b_idx)
+                acc.add(f"item {b_name}", s_hits, s_gains, pb == b_idx)
 
     denom = max(total_users, 1)
     return {
@@ -197,7 +199,13 @@ def _pad_dataset_to_batch_size(ds, batch_size: int):
     return ds.map(_pad_batch, num_parallel_calls=tf.data.AUTOTUNE)
 
 
-def evaluate(model, test_ds, steps: int | None = None, item_buckets=None) -> dict:
+def evaluate(
+    model,
+    test_ds,
+    steps: int | None = None,
+    item_buckets=None,
+    exclude_seen_slices: bool = False,
+) -> dict:
     """Compute HR@10 and NDCG@10 over an entire test dataset (or ``steps`` batches).
 
     On a single JAX device, uses the precomputed-table path, which also reports
@@ -214,7 +222,11 @@ def evaluate(model, test_ds, steps: int | None = None, item_buckets=None) -> dic
     dist = keras.distribution.distribution()
     if keras.backend.backend() == "jax":
         return _evaluate_with_precomputed_table(
-            model, test_ds, steps=steps, item_buckets=item_buckets
+            model,
+            test_ds,
+            steps=steps,
+            item_buckets=item_buckets,
+            exclude_seen_slices=exclude_seen_slices,
         )
 
     # Cache normalized table in compute_dtype for <=500k vocabs (including DataParallel)
@@ -299,7 +311,13 @@ def main(
     if probs_path.exists():
         from hstu_rec.slices import popularity_buckets
         item_buckets = popularity_buckets(np.load(probs_path))
-    results = evaluate(model, test_ds, steps=steps, item_buckets=item_buckets)
+    results = evaluate(
+        model,
+        test_ds,
+        steps=steps,
+        item_buckets=item_buckets,
+        exclude_seen_slices=config.training.eval_exclude_seen,
+    )
 
     print(f"Test users evaluated : {results['n_users']}")
     print(f"HR@10                : {results['hr@10']:.4f}")

@@ -400,9 +400,22 @@ def write_google_maps_metadata(
                 cat_str = ", ".join(cats[:3])
                 meta_bits = []
                 avg_r = obj.get("avg_rating")
+                avg_r_f = 0.0
                 if avg_r is not None:
                     try:
-                        meta_bits.append(f"{float(avg_r):.1f} stars")
+                        val = float(avg_r)
+                        if np.isfinite(val) and 0.0 <= val <= 5.0:
+                            avg_r_f = val
+                            meta_bits.append(f"{val:.1f} stars")
+                    except (TypeError, ValueError):
+                        pass
+                num_rev = obj.get("num_of_reviews")
+                num_rev_f = 0.0
+                if num_rev is not None:
+                    try:
+                        val = float(num_rev)
+                        if np.isfinite(val) and val >= 0.0:
+                            num_rev_f = val
                     except (TypeError, ValueError):
                         pass
                 if price_bucket > 0:
@@ -422,15 +435,18 @@ def write_google_maps_metadata(
                 if desc:
                     rich_title = f"{rich_title}. {desc}" if rich_title else desc
 
-                raw_records[item_id] = (primary_cat, cell, rich_title, price_bucket, lat_f, lon_f)
+                raw_records[item_id] = (
+                    cats[:3], cell, rich_title, price_bucket, lat_f, lon_f, avg_r_f, num_rev_f
+                )
         if downloaded and cleanup_downloads and meta_path.exists():
             meta_path.unlink()
 
     cat_counts: dict[str, int] = {}
     cell_counts: dict[str, int] = {}
-    for cat, cell, _title, _price, _lat, _lon in raw_records.values():
-        if cat:
-            cat_counts[cat] = cat_counts.get(cat, 0) + 1
+    for top_cats, cell, _title, _price, _lat, _lon, _ar, _nr in raw_records.values():
+        for c in top_cats:
+            if c:
+                cat_counts[c] = cat_counts.get(c, 0) + 1
         if cell:
             cell_counts[cell] = cell_counts.get(cell, 0) + 1
 
@@ -441,19 +457,27 @@ def write_google_maps_metadata(
     cell_to_id = {c: idx + 1 for idx, c in enumerate(top_cells)}
 
     category_ids = np.zeros(vocab_size + 1, dtype=np.int32)
+    multi_category_ids = np.zeros((vocab_size + 1, 3), dtype=np.int32)
     brand_ids = np.zeros(vocab_size + 1, dtype=np.int32)
     price_buckets = np.zeros(vocab_size + 1, dtype=np.int32)
     latitudes = np.zeros(vocab_size + 1, dtype=np.float32)
     longitudes = np.zeros(vocab_size + 1, dtype=np.float32)
+    avg_ratings = np.zeros(vocab_size + 1, dtype=np.float32)
+    num_reviews = np.zeros(vocab_size + 1, dtype=np.float32)
 
     title_rows = []
     id_to_gid = {int(v): k for k, v in gid_to_id.items()}
-    for item_id, (cat, cell, rich_title, price_bucket, lat_f, lon_f) in raw_records.items():
-        category_ids[item_id] = cat_to_id.get(cat, 0)
+    for item_id, (top_cats, cell, rich_title, price_bucket, lat_f, lon_f, avg_r_f, num_rev_f) in raw_records.items():
+        if top_cats:
+            category_ids[item_id] = cat_to_id.get(top_cats[0], 0)
+            for j, c in enumerate(top_cats[:3]):
+                multi_category_ids[item_id, j] = cat_to_id.get(c, 0)
         brand_ids[item_id] = cell_to_id.get(cell, 0)
         price_buckets[item_id] = price_bucket
         latitudes[item_id] = lat_f
         longitudes[item_id] = lon_f
+        avg_ratings[item_id] = avg_r_f
+        num_reviews[item_id] = num_rev_f
         title_rows.append({
             "item_id": item_id,
             "parent_asin": id_to_gid[item_id],
@@ -467,10 +491,13 @@ def write_google_maps_metadata(
     np.savez(
         out / "item_metadata.npz",
         category_ids=category_ids,
+        multi_category_ids=multi_category_ids,
         brand_ids=brand_ids,
         price_buckets=price_buckets,
         latitudes=latitudes,
         longitudes=longitudes,
+        avg_ratings=avg_ratings,
+        num_reviews=num_reviews,
         geo_neighbors=geo_neighbors,
         num_categories=np.int32(num_categories),
         num_brands=np.int32(num_brands),

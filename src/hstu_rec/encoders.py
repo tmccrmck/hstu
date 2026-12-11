@@ -84,12 +84,22 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
         semantic_ids=None,
         semantic_codebook_size: int = 256,
         gated: bool = False,
+        use_rich_metadata: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self._out_dim = int(out_dim)
         self._gated = bool(gated)
         self._has_meta = meta is not None
+        self._has_multi_cat = bool(
+            use_rich_metadata and meta is not None and "multi_category_ids" in meta
+        )
+        self._has_quality = bool(
+            use_rich_metadata
+            and meta is not None
+            and "avg_ratings" in meta
+            and "num_reviews" in meta
+        )
         self._has_titles = title_embs is not None
         self._has_geo = (
             meta is not None and "latitudes" in meta and "longitudes" in meta
@@ -102,12 +112,31 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
         )
         if self._has_meta:
             self._cat_ids = add_static_table(self, "cat_ids", meta["category_ids"], dtype="int32")
+            if self._has_multi_cat:
+                self._multi_cat_ids = add_static_table(
+                    self, "multi_cat_ids", meta["multi_category_ids"], dtype="int32"
+                )
             self._brand_ids = add_static_table(self, "brand_ids", meta["brand_ids"], dtype="int32")
             self._price_buckets = add_static_table(self, "price_buckets", meta["price_buckets"], dtype="int32")
             self.cat_emb = keras.layers.Embedding(int(meta["num_categories"]), 16, name="cat_emb")
             self.brand_emb = keras.layers.Embedding(int(meta["num_brands"]), 16, name="brand_emb")
             self.price_emb = keras.layers.Embedding(int(meta["num_price_buckets"]), 8, name="price_emb")
             self.meta_proj = keras.layers.Dense(out_dim, use_bias=False, name="meta_proj")
+        if self._has_quality:
+            avg_r = np.asarray(meta["avg_ratings"], dtype=np.float32)
+            num_r = np.asarray(meta["num_reviews"], dtype=np.float32)
+            has_r = (avg_r > 0.0).astype(np.float32)
+            has_n = (num_r > 0.0).astype(np.float32)
+            r_norm = np.where(has_r > 0.0, (avg_r - 3.5) / 1.5, 0.0).astype(np.float32)
+            n_log = np.where(has_n > 0.0, np.log1p(np.maximum(num_r, 0.0)) / 8.0, 0.0).astype(
+                np.float32
+            )
+            q_feats = np.stack(
+                [has_r, r_norm, r_norm * r_norm, has_n, n_log, r_norm * n_log], axis=-1
+            )
+            q_feats[0] = 0.0
+            self._quality_feats = add_static_table(self, "quality_feats", q_feats, dtype=table_dtype)
+            self.quality_proj = keras.layers.Dense(out_dim, use_bias=False, name="quality_proj")
         if self._has_geo:
             # Multi-scale Fourier (lat, lon) features: 12 octaves (~40,000 km down to ~100 m)
             lats = np.asarray(meta["latitudes"], dtype=np.float32) * np.float32(np.pi / 180.0)
@@ -141,7 +170,14 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             ]
             self.sem_proj = keras.layers.Dense(out_dim, use_bias=False, name="sem_proj")
         if self._gated:
-            self._n_comps = 1 + int(self._has_meta) + int(self._has_geo) + int(self._has_titles) + int(self._has_sem)
+            self._n_comps = (
+                1
+                + int(self._has_meta)
+                + int(self._has_quality)
+                + int(self._has_geo)
+                + int(self._has_titles)
+                + int(self._has_sem)
+            )
             self.fusion_gate = keras.layers.Dense(
                 self._n_comps,
                 kernel_initializer="zeros",
@@ -155,6 +191,8 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             self.brand_emb.build(input_shape)
             self.price_emb.build(input_shape)
             self.meta_proj.build((*input_shape, 40))
+        if self._has_quality:
+            self.quality_proj.build((*input_shape, 6))
         if self._has_geo:
             self.geo_proj.build((*input_shape, 48))
         if self._has_titles:
@@ -167,13 +205,28 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
             self.fusion_gate.build((*input_shape, self._n_comps * self._out_dim))
         super().build(input_shape)
 
+    def _pool_multi_cat(self, mc_ids):
+        emb = self.cat_emb(mc_ids)  # (..., 3, 16)
+        valid = keras.ops.cast(keras.ops.not_equal(mc_ids, 0), emb.dtype)  # (..., 3)
+        denom = keras.ops.maximum(keras.ops.sum(valid, axis=-1, keepdims=True), 1.0)
+        return keras.ops.sum(emb * keras.ops.expand_dims(valid, axis=-1), axis=-2) / denom
+
     def _parts(self, item_ids) -> list:
         parts = []
         if self._has_meta:
-            c = self.cat_emb(keras.ops.take(self._cat_ids, item_ids, axis=0))
+            if self._has_multi_cat:
+                c = self._pool_multi_cat(keras.ops.take(self._multi_cat_ids, item_ids, axis=0))
+            else:
+                c = self.cat_emb(keras.ops.take(self._cat_ids, item_ids, axis=0))
             b = self.brand_emb(keras.ops.take(self._brand_ids, item_ids, axis=0))
             p = self.price_emb(keras.ops.take(self._price_buckets, item_ids, axis=0))
             parts.append(self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1)))
+        if self._has_quality:
+            parts.append(
+                self.quality_proj(
+                    keras.ops.cast(keras.ops.take(self._quality_feats, item_ids, axis=0), self.compute_dtype)
+                )
+            )
         if self._has_geo:
             parts.append(
                 self.geo_proj(keras.ops.cast(keras.ops.take(self._geo_fourier, item_ids, axis=0), self.compute_dtype))
@@ -191,10 +244,17 @@ class ItemMetadataEncoder(_TrainableOnlySerializationMixin, keras.layers.Layer):
     def _chunk_parts(self, start: int, end: int) -> list:
         parts = []
         if self._has_meta:
-            c = self.cat_emb(self._cat_ids[start:end])
+            if self._has_multi_cat:
+                c = self._pool_multi_cat(self._multi_cat_ids[start:end])
+            else:
+                c = self.cat_emb(self._cat_ids[start:end])
             b = self.brand_emb(self._brand_ids[start:end])
             p = self.price_emb(self._price_buckets[start:end])
             parts.append(self.meta_proj(keras.ops.concatenate([c, b, p], axis=-1)))
+        if self._has_quality:
+            parts.append(
+                self.quality_proj(keras.ops.cast(self._quality_feats[start:end], self.compute_dtype))
+            )
         if self._has_geo:
             parts.append(self.geo_proj(keras.ops.cast(self._geo_fourier[start:end], self.compute_dtype)))
         if self._has_titles:
@@ -635,3 +695,73 @@ class LocalNeighborCrossAttention(_TrainableOnlySerializationMixin, keras.layers
         delta = self.out_proj(gate * ctx)
         seq_valid = keras.ops.cast(keras.ops.not_equal(input_ids, 0), seq_out.dtype)
         return seq_out + delta * keras.ops.expand_dims(seq_valid, axis=-1)
+
+
+class TargetTimeConditioner(_TrainableOnlySerializationMixin, keras.layers.Layer):
+    """Strictly causal post-HSTU query-time conditioner (local hour, day-of-week, delta_t).
+
+    Applied *after* HSTU self-attention so attention never peeks at future timestamps.
+    Converts UTC Unix timestamps into approximate local solar time using the anchor POI's
+    longitude (``round(lon * 240)`` seconds) and embeds ``(target_hour, target_dow,
+    log_bucket(target_ts - last_ts))`` via a zero-initialized residual MLP so training
+    begins identically at the unconditioned model.
+    """
+
+    def __init__(self, model_dim: int, longitudes=None, **kwargs):
+        super().__init__(**kwargs)
+        self._model_dim = int(model_dim)
+        self._has_lon = longitudes is not None
+        if self._has_lon:
+            lons = np.asarray(longitudes, dtype=np.float32)
+            # 15 deg longitude = 1 hour (3600s) -> 240s per degree; lon==0 stays 0
+            offsets = np.round(lons * 240.0).astype(np.int32)
+            offsets[0] = 0
+            self._lon_offset_sec = add_static_table(self, "target_lon_offset_sec", offsets, dtype="int32")
+
+        self.hour_emb = keras.layers.Embedding(24, 32, name="target_hour_emb")
+        self.dow_emb = keras.layers.Embedding(7, 16, name="target_dow_emb")
+        self.delta_emb = keras.layers.Embedding(129, 32, name="target_delta_emb")
+        self.hidden = keras.layers.Dense(self._model_dim, activation="silu", name="target_time_hidden")
+        self.out_proj = keras.layers.Dense(
+            self._model_dim,
+            use_bias=False,
+            kernel_initializer="zeros",
+            name="target_time_out",
+        )
+
+    def build(self, input_shape):
+        ts_shape = input_shape[:-1]
+        self.hour_emb.build(ts_shape)
+        self.dow_emb.build(ts_shape)
+        self.delta_emb.build(ts_shape)
+        self.hidden.build((*ts_shape, self._model_dim + 80))
+        self.out_proj.build((*ts_shape, self._model_dim))
+        super().build(input_shape)
+
+    def call(self, h, target_ts, last_ts, anchor_ids):
+        target_ts = keras.ops.cast(target_ts, "int32")
+        last_ts = keras.ops.cast(last_ts, "int32")
+        local_ts = target_ts
+        if self._has_lon:
+            local_ts = target_ts + keras.ops.take(self._lon_offset_sec, anchor_ids, axis=0)
+        hours = keras.ops.mod(keras.ops.floor_divide(local_ts, 3600), 24)
+        dows = keras.ops.mod(keras.ops.floor_divide(local_ts, 86400) + 4, 7)
+
+        delta_sec = keras.ops.cast(keras.ops.maximum(target_ts - last_ts, 0), "float32")
+        delta_clipped = keras.ops.clip(delta_sec, 1.0, 1e9)
+        delta_b = keras.ops.cast(
+            keras.ops.clip(keras.ops.floor(keras.ops.log(delta_clipped) / 0.301) + 1.0, 1.0, 128.0),
+            "int32",
+        )
+        valid_delta = keras.ops.logical_and(
+            keras.ops.greater(target_ts, 0), keras.ops.greater(last_ts, 0)
+        )
+        delta_b = keras.ops.where(valid_delta, delta_b, keras.ops.zeros_like(delta_b))
+
+        t_feat = keras.ops.concatenate(
+            [self.hour_emb(hours), self.dow_emb(dows), self.delta_emb(delta_b)], axis=-1
+        )
+        t_feat = keras.ops.cast(t_feat, h.dtype)
+        delta_h = self.out_proj(self.hidden(keras.ops.concatenate([h, t_feat], axis=-1)))
+        valid = keras.ops.cast(keras.ops.greater(target_ts, 0), h.dtype)
+        return h + delta_h * keras.ops.expand_dims(valid, axis=-1)
