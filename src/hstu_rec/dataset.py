@@ -53,6 +53,8 @@ class ModelConfig:
     use_target_time: bool = False  # post-HSTU query-time conditioning (hour, dow, delta since last)
     use_rich_metadata: bool = False  # top-3 multi-category pooling + explicit avg_rating & log(reviews)
     exclude_emb_weight_decay: bool = False  # exclude embedding/bias tables from AdamW weight decay
+    history_local_time: bool = False  # history hour/dow in per-visit local solar time (lon offset)
+    target_time_use_delta: bool = True  # TargetTimeConditioner uses log-bucketed (target_ts - last_ts)
 
 
 @dataclasses.dataclass
@@ -71,6 +73,7 @@ class TrainingConfig:
     eval_batch_size: int | None = None
     shard_embeddings: bool = False
     eval_exclude_seen: bool = False  # checkpoint fast val on exclude-seen NDCG@10 (0%-repeat datasets)
+    mask_same_user_in_batch: bool = False  # don't use a user's own last target as an in-batch negative
 
 
 @dataclasses.dataclass

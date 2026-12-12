@@ -15,6 +15,65 @@ import argparse
 from pathlib import Path
 
 
+def _default_timestamps(n: int, end_ts: int) -> list[int]:
+    """Fallback history timestamps when none are supplied: one visit per day ending at ``end_ts``."""
+    return [int(end_ts - (n - i) * 86_400) for i in range(n)]
+
+
+def build_inputs(
+    history_ids: list[int],
+    max_sequence_length: int,
+    timestamps: list[int] | None = None,
+    use_timestamps: bool = False,
+    ratings: list[int] | None = None,
+    use_ratings: bool = False,
+    target_timestamp: int | None = None,
+    use_target_time: bool = False,
+    history_profile_len: int = 0,
+) -> dict:
+    """Build a single-user model input dict matching the eval TFRecord layout.
+
+    Mirrors ``write_tfrecords_from_arrays``: the most recent ``max_sequence_length`` visits go in
+    ``input_ids`` and up to ``history_profile_len`` earlier visits go in ``old_ids``. Missing
+    ratings default to the neutral value 0 (padding/unknown) rather than a fake 5 stars.
+    """
+    import time
+
+    import numpy as np
+    from hstu_rec.preprocess.tfrecords import _pad_left
+
+    n = len(history_ids)
+    if timestamps is not None and len(timestamps) != n:
+        raise ValueError(f"timestamps has {len(timestamps)} entries but history has {n}")
+    if ratings is not None and len(ratings) != n:
+        raise ValueError(f"ratings has {len(ratings)} entries but history has {n}")
+
+    now = int(time.time())
+    tgt_ts = int(target_timestamp) if target_timestamp is not None else now
+    if timestamps is None and (use_timestamps or use_target_time):
+        timestamps = _default_timestamps(n, tgt_ts)
+
+    split = max(0, n - max_sequence_length)
+    window_ids = history_ids[split:]
+    inputs: dict[str, np.ndarray] = {
+        "input_ids": np.array([_pad_left(window_ids, max_sequence_length)], dtype=np.int32)
+    }
+    if use_timestamps or use_target_time:
+        inputs["timestamps"] = np.array(
+            [_pad_left(list(timestamps[split:]), max_sequence_length)], dtype=np.int32
+        )
+    if use_ratings:
+        rat = list(ratings[split:]) if ratings is not None else [0] * len(window_ids)
+        inputs["ratings"] = np.array([_pad_left(rat, max_sequence_length)], dtype=np.int32)
+    if use_target_time:
+        inputs["target_timestamps"] = np.array([tgt_ts], dtype=np.int32)
+    if history_profile_len > 0:
+        inputs["old_ids"] = np.array(
+            [_pad_left(history_ids[:split], history_profile_len)], dtype=np.int32
+        )
+    return inputs
+
+
 def recommend_ids(
     model,
     history_ids: list[int],
@@ -25,20 +84,24 @@ def recommend_ids(
     ratings: list[int] | None = None,
     use_ratings: bool = False,
     exclude_seen: bool = True,
+    target_timestamp: int | None = None,
+    use_target_time: bool = False,
+    history_profile_len: int = 0,
 ) -> list[tuple[int, float]]:
     """Return top-K ``(item_id, score)`` recommendations for a single user history."""
     import numpy as np
-    from hstu_rec.preprocess.tfrecords import _pad_left
 
-    padded_ids = np.array([_pad_left(history_ids, max_sequence_length)], dtype=np.int32)
-    inputs: dict[str, np.ndarray] = {"input_ids": padded_ids}
-    if use_timestamps:
-        ts = timestamps if timestamps is not None else list(range(1, len(history_ids) + 1))
-        inputs["timestamps"] = np.array([_pad_left(ts, max_sequence_length)], dtype=np.int32)
-    if use_ratings:
-        rat = ratings if ratings is not None else [5] * len(history_ids)
-        inputs["ratings"] = np.array([_pad_left(rat, max_sequence_length)], dtype=np.int32)
-
+    inputs = build_inputs(
+        history_ids,
+        max_sequence_length,
+        timestamps=timestamps,
+        use_timestamps=use_timestamps,
+        ratings=ratings,
+        use_ratings=use_ratings,
+        target_timestamp=target_timestamp,
+        use_target_time=use_target_time,
+        history_profile_len=history_profile_len,
+    )
     if (
         getattr(model, "_vocab_size", 0) > 500_000
         and hasattr(model, "score_with_table")
@@ -67,6 +130,9 @@ def main(
     model_path: str | None = None,
     items: str | None = None,
     top_k: int = 10,
+    timestamps: str | None = None,
+    ratings: str | None = None,
+    target_time: int | None = None,
 ) -> None:
     if any(a is None for a in (config_path, data_dir, model_path, items)):
         parser = argparse.ArgumentParser(description="Recommend next items with HSTU")
@@ -77,12 +143,26 @@ def main(
             "--items", required=True, help="Comma-separated parent_asin history (oldest→newest)"
         )
         parser.add_argument("--top-k", type=int, default=10, help="Number of items to return")
+        parser.add_argument(
+            "--timestamps", default=None,
+            help="Comma-separated Unix seconds per history item (default: one per day ending now)",
+        )
+        parser.add_argument(
+            "--ratings", default=None, help="Comma-separated 1-5 ratings per history item (default: unknown)"
+        )
+        parser.add_argument(
+            "--target-time", type=int, default=None,
+            help="Unix seconds of the query/visit time for target-time models (default: now)",
+        )
         args = parser.parse_args()
         config_path = args.config
         data_dir = args.data
         model_path = args.model
         items = args.items
         top_k = args.top_k
+        timestamps = args.timestamps
+        ratings = args.ratings
+        target_time = args.target_time
 
     import keras
     import pandas as pd
@@ -105,19 +185,35 @@ def main(
         titles = dict(zip(tdf["item_id"], tdf["title"]))
 
     raw_asins = [a.strip() for a in items.split(",") if a.strip()]
-    history_ids = [int(asin_to_id[a]) for a in raw_asins if a in asin_to_id]
+    ts_list = [int(t) for t in timestamps.split(",")] if timestamps else None
+    rat_list = [int(r) for r in ratings.split(",")] if ratings else None
+    for name, lst in (("timestamps", ts_list), ("ratings", rat_list)):
+        if lst is not None and len(lst) != len(raw_asins):
+            raise ValueError(f"--{name} has {len(lst)} entries but --items has {len(raw_asins)}")
+    keep = [i for i, a in enumerate(raw_asins) if a in asin_to_id]
+    history_ids = [int(asin_to_id[raw_asins[i]]) for i in keep]
+    if ts_list is not None:
+        ts_list = [ts_list[i] for i in keep]
+    if rat_list is not None:
+        rat_list = [rat_list[i] for i in keep]
     if not history_ids:
         raise ValueError(f"None of the provided ASINs were found in {data / 'item_map.parquet'}")
 
     model = build_model_from_config(config, data_dir, for_eval=True, weights_path=model_path)
 
+    profile_len = config.dataset.history_profile_len if config.model.history_profile != "none" else 0
     recs = recommend_ids(
         model,
         history_ids=history_ids,
         max_sequence_length=config.model.max_sequence_length,
         top_k=top_k,
+        timestamps=ts_list,
         use_timestamps=config.model.use_timestamps or config.model.use_periodic_time,
+        ratings=rat_list,
         use_ratings=config.model.use_ratings,
+        target_timestamp=target_time,
+        use_target_time=config.model.use_target_time,
+        history_profile_len=max(1, profile_len) if config.model.history_profile != "none" else 0,
     )
 
     print(f"Top-{len(recs)} recommendations for {len(history_ids)} history item(s):")

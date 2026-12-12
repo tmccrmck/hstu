@@ -707,9 +707,10 @@ class TargetTimeConditioner(_TrainableOnlySerializationMixin, keras.layers.Layer
     begins identically at the unconditioned model.
     """
 
-    def __init__(self, model_dim: int, longitudes=None, **kwargs):
+    def __init__(self, model_dim: int, longitudes=None, use_delta: bool = True, **kwargs):
         super().__init__(**kwargs)
         self._model_dim = int(model_dim)
+        self._use_delta = bool(use_delta)
         self._has_lon = longitudes is not None
         if self._has_lon:
             lons = np.asarray(longitudes, dtype=np.float32)
@@ -756,6 +757,8 @@ class TargetTimeConditioner(_TrainableOnlySerializationMixin, keras.layers.Layer
         valid_delta = keras.ops.logical_and(
             keras.ops.greater(target_ts, 0), keras.ops.greater(last_ts, 0)
         )
+        if not self._use_delta:
+            valid_delta = keras.ops.zeros_like(valid_delta)
         delta_b = keras.ops.where(valid_delta, delta_b, keras.ops.zeros_like(delta_b))
 
         t_feat = keras.ops.concatenate(

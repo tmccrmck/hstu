@@ -11,6 +11,18 @@ def l2_normalize(x, eps: float = 1e-6):
     return x / norm
 
 
+def _same_user_in_batch_mask(targets, num_sampled: int):
+    """``(B*L, num_sampled + B)`` bool mask: True where an in-batch column belongs to the row's own user."""
+    batch, seq_len = targets.shape[0], targets.shape[1]
+    row_user = keras.ops.reshape(
+        keras.ops.repeat(keras.ops.arange(batch, dtype="int32"), seq_len), (-1, 1)
+    )  # (N, 1)
+    col_user = keras.ops.expand_dims(keras.ops.arange(batch, dtype="int32"), axis=0)  # (1, B)
+    same_user = keras.ops.equal(row_user, col_user)  # (N, B)
+    uniform_part = keras.ops.zeros((batch * seq_len, num_sampled), dtype="bool")
+    return keras.ops.concatenate([uniform_part, same_user], axis=1)
+
+
 def sampled_softmax_loss(
     emb_table,
     user_emb,
@@ -29,6 +41,7 @@ def sampled_softmax_loss(
     num_geo_negatives: int = 0,
     geo_loss_weight: float = 0.0,
     item_bias=None,
+    mask_same_user_in_batch: bool = False,
 ):
     """Sampled softmax loss with L2-normalised cosine similarity.
 
@@ -40,6 +53,10 @@ def sampled_softmax_loss(
       - Log-Q popularity-corrected in-batch negatives (``use_in_batch_negatives``)
       - Precomputed KD-tree hard geo-local negatives (``geo_neighbors``, ``num_geo_negatives``)
       - Last-place + causal user-centroid Haversine logit bias (``cand_dist_bias``)
+
+    ``mask_same_user_in_batch=True`` (all-position training only) masks in-batch column ``b``
+    for every position of sequence ``b``: that column is user ``b``'s own most recent target,
+    i.e. a *future* visit of the same user for all earlier positions, not a true negative.
     """
     if vocab_size is None:
         vocab_size = keras.ops.shape(emb_table)[0]
@@ -97,6 +114,10 @@ def sampled_softmax_loss(
         keras.ops.expand_dims(neg_ids, axis=0),
         keras.ops.expand_dims(flat_targets, axis=1),
     )
+    if use_in_batch_negatives and mask_same_user_in_batch and len(targets.shape) == 2:
+        accidental_hits = keras.ops.logical_or(
+            accidental_hits, _same_user_in_batch_mask(targets, num_sampled)
+        )
 
     flat_anchors = keras.ops.reshape(anchor_ids, (-1,)) if anchor_ids is not None else None
     seq_ids = anchor_ids if (anchor_ids is not None and len(anchor_ids.shape) == 2) else None

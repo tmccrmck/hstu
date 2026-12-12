@@ -72,6 +72,9 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         item_embedding_semantic_ids=None,
         use_target_time: bool = False,
         use_rich_metadata: bool = False,
+        history_local_time: bool = False,
+        target_time_use_delta: bool = True,
+        mask_same_user_in_batch: bool = False,
         **kwargs,
     ):
         super().__init__(name="hstu_rec", **kwargs)
@@ -81,6 +84,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
         self._model_dim = model_dim
         self._num_sampled = num_sampled
         self._use_in_batch_negatives = use_in_batch_negatives
+        self._mask_same_user_in_batch = bool(mask_same_user_in_batch)
         self._num_geo_negatives = num_geo_negatives
         self._geo_loss_weight = float(geo_loss_weight)
         self._semantic_id_aux_weight = float(semantic_id_aux_weight)
@@ -165,6 +169,15 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             and "latitudes" in item_metadata
             and "longitudes" in item_metadata
         )
+        # Per-visit local solar time for history hour/dow embeddings (15 deg lon = 1 h).
+        # Keeps history features consistent with TargetTimeConditioner across US timezones.
+        self._hist_lon_offset_sec = None
+        if history_local_time and use_periodic_time and has_coords:
+            offsets = np.round(np.asarray(item_metadata["longitudes"], dtype=np.float32) * 240.0).astype(np.int32)
+            offsets[0] = 0
+            self._hist_lon_offset_sec = add_static_table(
+                self, "hist_lon_offset_sec", offsets, dtype="int32"
+            )
         self.spatial_bias = (
             RelativeSpatialDistanceBias(
                 item_metadata["latitudes"],
@@ -225,6 +238,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             TargetTimeConditioner(
                 model_dim=model_dim,
                 longitudes=item_metadata["longitudes"] if has_coords else None,
+                use_delta=target_time_use_delta,
                 name="target_time",
             )
             if use_target_time
@@ -400,6 +414,8 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
             action_embeddings = self.rating_embedding(ratings) * mask_c
         if self.hour_embedding is not None:
             ts = keras.ops.cast(inputs["timestamps"], "int32")
+            if self._hist_lon_offset_sec is not None:
+                ts = ts + keras.ops.take(self._hist_lon_offset_sec, input_ids, axis=0)
             hours = keras.ops.mod(keras.ops.floor_divide(ts, 3600), 24)
             dows = keras.ops.mod(keras.ops.floor_divide(ts, 86400) + 4, 7)
             periodic = (self.hour_embedding(hours) + self.dow_embedding(dows)) * mask_c
@@ -504,6 +520,7 @@ class HSTURecommender(_TrainableOnlySerializationMixin, keras.Model):
                 num_geo_negatives=self._num_geo_negatives,
                 geo_loss_weight=self._geo_loss_weight,
                 item_bias=self.item_bias,
+                mask_same_user_in_batch=self._mask_same_user_in_batch,
             )
             if self.sem_heads is not None and self.meta_encoder is not None:
                 # Auxiliary next-code cross-entropy over target POI's (c_1, ..., c_L)
@@ -579,6 +596,9 @@ def build_model(
     use_target_time: bool = False,
     use_rich_metadata: bool = False,
     exclude_emb_weight_decay: bool = False,
+    history_local_time: bool = False,
+    target_time_use_delta: bool = True,
+    mask_same_user_in_batch: bool = False,
 ) -> HSTURecommender:
     """Build and compile an :class:`HSTURecommender` with AdamW + optional CosineDecay."""
     if train_steps is not None and train_steps > 0:
@@ -629,6 +649,9 @@ def build_model(
         item_embedding_semantic_ids=item_embedding_semantic_ids,
         use_target_time=use_target_time,
         use_rich_metadata=use_rich_metadata,
+        history_local_time=history_local_time,
+        target_time_use_delta=target_time_use_delta,
+        mask_same_user_in_batch=mask_same_user_in_batch,
     )
     optimizer = keras.optimizers.AdamW(learning_rate=lr_schedule, weight_decay=1e-2)
     if exclude_emb_weight_decay:
@@ -746,6 +769,9 @@ def build_model_from_config(
         use_target_time=config.model.use_target_time,
         use_rich_metadata=config.model.use_rich_metadata,
         exclude_emb_weight_decay=config.model.exclude_emb_weight_decay,
+        history_local_time=config.model.history_local_time,
+        target_time_use_delta=config.model.target_time_use_delta,
+        mask_same_user_in_batch=False if for_eval else config.training.mask_same_user_in_batch,
     )
 
     if weights_path is not None:
