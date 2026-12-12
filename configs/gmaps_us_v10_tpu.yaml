@@ -1,0 +1,56 @@
+dataset:
+  name: gmaps_us_rich
+  format: google_maps
+  states: ["ALL"]          # All 50 US states + District of Columbia (51 total)
+  min_interactions: 10
+  num_train_shards: 64
+  max_geo_cells: 65536
+  tfrecord_compression: GZIP
+  train_windows: 1
+  history_profile_len: 150 # uses pre-window old_ids stored in hstu-rec-gmaps-us-rich-data
+
+model:
+  vocab_size: null
+  max_sequence_length: 50
+  model_dim: 256
+  num_heads: 8
+  num_layers: 4
+  dropout: 0.2
+  learning_rate: 0.0015
+  use_timestamps: true
+  use_periodic_time: true
+  use_spatial_bias: true
+  use_candidate_distance_bias: true
+  use_item_metadata: true
+  use_ratings: true
+  use_title_embeddings: true
+  use_gated_fusion: true
+  use_semantic_ids: true
+  semantic_id_levels: 3
+  semantic_id_codebook_size: 256
+  semantic_id_aux_weight: 0.0
+  history_profile: embedding       # Track B-c: mean fused embeddings of up to 150 pre-window visits
+  item_embedding_mode: low_rank    # Track A3: 2.88M x 32 -> 256 (~1.82 GB ckpt; beat low_rank64 on NY)
+  item_embedding_dim: 32
+  use_target_time: true            # Post-HSTU causal TargetTimeConditioner (local hour, dow, delta_t)
+  target_time_use_delta: true
+  use_rich_metadata: true          # Top-3 multi-category pooling + avg_rating & log(num_reviews)
+  exclude_emb_weight_decay: true   # No AdamW decay on embeddings/biases/log_temperature
+  history_local_time: true         # History hour/dow in per-visit local solar time (aligns 6 US timezones)
+
+training:
+  batch_size: 512                  # 64/chip across 8 TPU v5e cores (DataParallel)
+  eval_batch_size: 64              # 8/chip during fast val; 64 on single TPU chip for test eval
+  train_steps: 40000               # 8 epochs x 5,000 steps (matches us-gpu-v9)
+  steps_per_eval: 500              # 32,000 nationwide val users per epoch
+  steps_per_loop: 5000
+  model_dir: runs/gmaps_us_v10
+  num_sampled: 1024
+  use_in_batch_negatives: true
+  mask_same_user_in_batch: true    # Mask user b's own future target out of in-batch negatives (+12.4% NY tail)
+  num_geo_negatives: 4
+  geo_loss_weight: 0.0
+  mixed_precision: mixed_bfloat16  # TPU v5e native bfloat16
+  steps_per_execution: 50
+  shard_embeddings: false          # DataParallel: ~6.2 GB / 16 GB HBM per TPU chip with low_rank32
+  eval_exclude_seen: true          # Checkpoint & slice on exclude-seen NDCG@10 (0%-repeat dataset)
