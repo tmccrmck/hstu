@@ -340,10 +340,10 @@ def format_error_analysis(name: str, summary: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
-def paired_compare(path_a: str | Path, path_b: str | Path) -> dict[str, float | int]:
-    """Run a paired comparison on saved ``per_user_*.npz`` files from two runs."""
-    a = np.load(path_a)
-    b = np.load(path_b)
+def paired_compare(path_a: str | Path | dict, path_b: str | Path | dict) -> dict[str, float | int]:
+    """Run a paired comparison on saved ``per_user_*.npz`` files (or in-memory dicts) from two runs."""
+    a = path_a if isinstance(path_a, dict) else np.load(path_a)
+    b = path_b if isinstance(path_b, dict) else np.load(path_b)
     if not np.array_equal(a["target_id"], b["target_id"]):
         raise ValueError("Target IDs do not match; cannot run paired comparison on different user orders.")
     ha = a["hit10"].astype(np.float64)

@@ -87,21 +87,42 @@ def recommend_ids(
     target_timestamp: int | None = None,
     use_target_time: bool = False,
     history_profile_len: int = 0,
+    reranker=None,
+    reranker_k: int = 256,
 ) -> list[tuple[int, float]]:
-    """Return top-K ``(item_id, score)`` recommendations for a single user history."""
+    """Return top-K ``(item_id, score)`` recommendations for a single user history.
+
+    When ``reranker`` (an :class:`HSTUStage2Reranker`) is provided, Stage-1 retrieves
+    the top-``reranker_k`` candidates + decomposed scores and ``reranker`` produces the
+    final ranking.
+    """
     import numpy as np
 
     inputs = build_inputs(
         history_ids,
         max_sequence_length,
         timestamps=timestamps,
-        use_timestamps=use_timestamps,
+        use_timestamps=use_timestamps or (reranker is not None),
         ratings=ratings,
-        use_ratings=use_ratings,
+        use_ratings=use_ratings or (reranker is not None),
         target_timestamp=target_timestamp,
-        use_target_time=use_target_time,
+        use_target_time=use_target_time or (reranker is not None),
         history_profile_len=history_profile_len,
     )
+    if reranker is not None:
+        from hstu_rec.evaluate import _precompute_norm_table_chunked
+        from hstu_rec.reranker.mine import retrieve_top_k_with_scores
+
+        norm_table = _precompute_norm_table_chunked(model)
+        cand_ids, s1_scores = retrieve_top_k_with_scores(
+            model, inputs, norm_table, k=reranker_k, exclude_seen=exclude_seen
+        )
+        rr_inputs = {**inputs, "cand_ids": cand_ids, "stage1_scores": s1_scores}
+        rr_logits = np.asarray(reranker(rr_inputs, training=False))[0]
+        cand_np = np.asarray(cand_ids, dtype=np.int32)[0]
+        k = min(top_k, len(cand_np))
+        order = np.argsort(-rr_logits)[:k]
+        return [(int(cand_np[i]), float(rr_logits[i])) for i in order if cand_np[i] > 0]
     if (
         getattr(model, "_vocab_size", 0) > 500_000
         and hasattr(model, "score_with_table")
@@ -133,6 +154,7 @@ def main(
     timestamps: str | None = None,
     ratings: str | None = None,
     target_time: int | None = None,
+    reranker_dir: str | None = None,
 ) -> None:
     if any(a is None for a in (config_path, data_dir, model_path, items)):
         parser = argparse.ArgumentParser(description="Recommend next items with HSTU")
@@ -154,6 +176,10 @@ def main(
             "--target-time", type=int, default=None,
             help="Unix seconds of the query/visit time for target-time models (default: now)",
         )
+        parser.add_argument(
+            "--reranker-dir", default=None,
+            help="Optional Stage-2 reranker directory (reranker.weights.h5 + reranker_config.json)",
+        )
         args = parser.parse_args()
         config_path = args.config
         data_dir = args.data
@@ -163,6 +189,7 @@ def main(
         timestamps = args.timestamps
         ratings = args.ratings
         target_time = args.target_time
+        reranker_dir = args.reranker_dir
 
     import keras
     import pandas as pd
@@ -201,6 +228,32 @@ def main(
 
     model = build_model_from_config(config, data_dir, for_eval=True, weights_path=model_path)
 
+    reranker = None
+    reranker_k = 256
+    if reranker_dir is not None:
+        import json
+        from hstu_rec.evaluate import _precompute_norm_table_chunked
+        from hstu_rec.reranker.train import build_reranker_from_stage1_config
+
+        rr_p = Path(reranker_dir)
+        rr_cfg = json.loads((rr_p / "reranker_config.json").read_text())
+        reranker_k = int(rr_cfg["k_candidates"])
+        norm_table = _precompute_norm_table_chunked(model)
+        reranker = build_reranker_from_stage1_config(
+            config,
+            data_dir,
+            rr_p,
+            stage1_norm_table=norm_table,
+            model_dim=rr_cfg["model_dim"],
+            num_heads=rr_cfg["num_heads"],
+            num_cross_layers=rr_cfg["num_cross_layers"],
+            num_listwise_layers=rr_cfg["num_listwise_layers"],
+            use_cross_attn=rr_cfg["use_cross_attn"],
+            use_listwise_attn=rr_cfg["use_listwise_attn"],
+            weights_path=rr_p / "reranker.weights.h5",
+            k_candidates=reranker_k,
+        )
+
     profile_len = config.dataset.history_profile_len if config.model.history_profile != "none" else 0
     recs = recommend_ids(
         model,
@@ -214,6 +267,8 @@ def main(
         target_timestamp=target_time,
         use_target_time=config.model.use_target_time,
         history_profile_len=max(1, profile_len) if config.model.history_profile != "none" else 0,
+        reranker=reranker,
+        reranker_k=reranker_k,
     )
 
     print(f"Top-{len(recs)} recommendations for {len(history_ids)} history item(s):")
