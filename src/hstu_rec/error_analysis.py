@@ -400,6 +400,13 @@ def collect_split_predictions(
     all_vars = list(model.trainable_variables) + list(model.non_trainable_variables)
     var_values = [v.value for v in all_vars]
     has_geo = model.cand_dist_bias is not None
+    has_cat = getattr(model, "cand_cat_bias", None) is not None
+    dist = keras.distribution.distribution()
+
+    def _shard_batch_arr(arr):
+        if dist is None:
+            return arr
+        return keras.distribution.distribute_tensor(arr, dist.get_data_layout(arr.shape))
 
     @jax.jit
     def score_step(inputs, targets, table, v_vals):
@@ -412,6 +419,8 @@ def collect_split_predictions(
             )
             bias_vec = keras.ops.cast(model.item_bias, "float32")
             logits = cos_logits + keras.ops.expand_dims(bias_vec, axis=0)
+            if has_cat:
+                logits = logits + keras.ops.cast(model.cand_cat_bias(user_emb), "float32")
             if has_geo:
                 geo_logits = keras.ops.cast(
                     model.cand_dist_bias(inputs["input_ids"], user_emb=user_emb), "float32"
@@ -449,13 +458,16 @@ def collect_split_predictions(
 
     t_list, topk_list, rank_list, inp_list = [], [], [], []
     cos_list, bias_list, geo_list, tot_list = [], [], [], []
+    t_start = time.perf_counter()
     for step_idx, batch in enumerate(ds):
         if steps is not None and step_idx >= steps:
             break
         batch_x, batch_y = batch[0], batch[1]
         x_np = {key: np.asarray(val) for key, val in batch_x.items()}
         y_np = np.asarray(batch_y, dtype=np.int32)
-        top_idx, rank, cd, bd, gd, td = score_step(x_np, y_np, norm_table, var_values)
+        x_dev = {key: _shard_batch_arr(val) for key, val in x_np.items()}
+        y_dev = _shard_batch_arr(y_np)
+        top_idx, rank, cd, bd, gd, td = score_step(x_dev, y_dev, norm_table, var_values)
         t_list.append(y_np)
         topk_list.append(np.asarray(top_idx, dtype=np.int32))
         rank_list.append(np.asarray(rank, dtype=np.int32))
@@ -464,6 +476,12 @@ def collect_split_predictions(
         bias_list.append(np.asarray(bd, dtype=np.float32))
         geo_list.append(np.asarray(gd, dtype=np.float32))
         tot_list.append(np.asarray(td, dtype=np.float32))
+        if (step_idx + 1) % 250 == 0:
+            print(
+                f"  error_analysis progress: {sum(len(a) for a in t_list):,} users "
+                f"({step_idx + 1} batches, {time.perf_counter() - t_start:.1f}s)",
+                flush=True,
+            )
 
     return {
         "targets": np.concatenate(t_list, axis=0),
@@ -517,10 +535,12 @@ def main(
     from hstu_rec.preprocess.metadata import load_item_metadata
     from hstu_rec.preprocess.semantic_ids import load_semantic_ids
     from hstu_rec.slices import popularity_buckets
+    from hstu_rec.train import setup_distribution
 
     config = load_config(config_path)
     if config.training.mixed_precision:
         keras.mixed_precision.set_global_policy(config.training.mixed_precision)
+    num_devices = setup_distribution(config)
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -544,6 +564,8 @@ def main(
             continue
         t0 = time.perf_counter()
         factory = make_data_factory(config, data_dir, split)
+        if num_devices > 1:
+            factory.drop_remainder = True
         steps = max(1, max_users // factory.batch_size)
         preds = collect_split_predictions(
             model, factory.make(), norm_table=norm_table, steps=steps, exclude_seen=exclude_seen

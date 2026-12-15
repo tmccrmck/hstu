@@ -113,7 +113,10 @@ def _evaluate_with_precomputed_table(
     total_m_ndcg = 0.0
     total_seen_top1 = 0.0
     total_seen_frac = 0.0
+    import time
+
     total_users = 0
+    t_eval_start = time.perf_counter()
     for step_idx, batch in enumerate(test_ds):
         if steps is not None and step_idx >= steps:
             break
@@ -165,6 +168,13 @@ def _evaluate_with_precomputed_table(
             pb = buckets_np[y_real]
             for b_idx, b_name in POPULARITY_NAMES.items():
                 acc.add(f"item {b_name}", s_hits, s_gains, pb == b_idx)
+        if (step_idx + 1) % 500 == 0:
+            dt = time.perf_counter() - t_eval_start
+            print(
+                f"  eval progress: {total_users:,} users ({step_idx + 1} batches, {dt:.1f}s) "
+                f"no_seen hr={total_m_hr / max(total_users, 1):.4f} ndcg={total_m_ndcg / max(total_users, 1):.4f}",
+                flush=True,
+            )
 
     denom = max(total_users, 1)
     return {
@@ -290,9 +300,10 @@ def main(
     config = load_config(config_path)
     if config.training.mixed_precision:
         keras.mixed_precision.set_global_policy(config.training.mixed_precision)
-    # Only shard across devices when the catalogue needs it (ModelParallel). Otherwise evaluate
-    # on one device: exact (no padding), and reports per-slice metrics.
-    num_devices = setup_distribution(config) if config.training.shard_embeddings else 1
+    # Use all available devices (DataParallel or ModelParallel) so large-vocab eval
+    # scales across 8 TPU cores / 2 GPUs; _evaluate_with_precomputed_table handles
+    # zero-weight padding and exact slice metrics cleanly.
+    num_devices = setup_distribution(config)
     model = build_model_from_config(config, data_dir, for_eval=True, weights_path=model_path)
 
     test_factory = make_data_factory(config, data_dir, "test")
