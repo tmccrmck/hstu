@@ -347,6 +347,13 @@ def mine_split(
 
             if max_users is not None and processed >= max_users:
                 break
+            if processed > 0 and processed % 32_000 < b_size:
+                print(
+                    f"  mine progress ({out_path.name}): {processed:,} users, "
+                    f"written={written:,}, recall@{k}={hits_k / max(processed, 1):.4f} "
+                    f"({time.perf_counter() - t0:.1f}s)",
+                    flush=True,
+                )
 
     dt = time.perf_counter() - t0
     stats = {
@@ -389,9 +396,11 @@ def main() -> None:
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Persist frozen Stage-1 normalized item embeddings once so Stage-2 trains standalone
-    np.save(out_dir / "stage1_norm_table.npy", np.asarray(norm_table, dtype=np.float16))
-    print(f"Saved stage1_norm_table.npy ({norm_table.shape})", flush=True)
+    # Persist frozen Stage-1 normalized item embeddings once so Stage-2 trains standalone.
+    # Cast via float32 first so JAX bfloat16 converts cleanly to NumPy float16.
+    norm_f16 = np.asarray(keras.ops.cast(norm_table, "float32"), dtype=np.float16)
+    np.save(out_dir / "stage1_norm_table.npy", norm_f16)
+    print(f"Saved stage1_norm_table.npy ({norm_f16.shape})", flush=True)
 
     def _make_ds(split: str):
         f = make_data_factory(config, args.data, split)

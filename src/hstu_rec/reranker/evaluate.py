@@ -39,15 +39,31 @@ def evaluate_reranker(
     tgt_ids_all, top1_s2_all = [], []
     in_topk_total = 0
 
+    use_jax_jit = keras.backend.backend() == "jax"
+    if use_jax_jit:
+        import jax
+
+        all_vars = list(model.trainable_variables) + list(model.non_trainable_variables)
+        var_values = [v.value for v in all_vars]
+
+        @jax.jit
+        def _score_batch(x_in, v_vals):
+            with keras.StatelessScope(state_mapping=list(zip(all_vars, v_vals))):
+                return model(x_in, training=False)
+
     for step_idx, (batch_x, batch_y) in enumerate(ds):
         if steps is not None and step_idx >= steps:
             break
-        s2_logits = np.asarray(model(batch_x, training=False), dtype=np.float32)  # (B, K)
-        s1_scores = np.asarray(batch_x["stage1_scores"], dtype=np.float32)        # (B, K, 5)
-        s1_logits = s1_scores.sum(axis=-1)                                        # (B, K)
-        cand_ids = np.asarray(batch_x["cand_ids"], dtype=np.int32)                # (B, K)
-        input_ids = np.asarray(batch_x["input_ids"], dtype=np.int32)              # (B, L)
-        tgt_pos = np.asarray(batch_y, dtype=np.int32)                             # (B,)
+        x_np = {k: np.asarray(v) for k, v in batch_x.items()}
+        if use_jax_jit:
+            s2_logits = np.asarray(_score_batch(x_np, var_values), dtype=np.float32)  # (B, K)
+        else:
+            s2_logits = np.asarray(model(x_np, training=False), dtype=np.float32)     # (B, K)
+        s1_scores = np.asarray(x_np["stage1_scores"], dtype=np.float32)               # (B, K, 5)
+        s1_logits = s1_scores.sum(axis=-1)                                            # (B, K)
+        cand_ids = np.asarray(x_np["cand_ids"], dtype=np.int32)                       # (B, K)
+        input_ids = np.asarray(x_np["input_ids"], dtype=np.int32)                     # (B, L)
+        tgt_pos = np.asarray(batch_y, dtype=np.int32)                                 # (B,)
 
         bs, k_len = s2_logits.shape
         valid_cand = cand_ids > 0
