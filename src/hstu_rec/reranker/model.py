@@ -176,7 +176,6 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
         self.hour_emb = keras.layers.Embedding(24, 12, name="rr_hour_emb")
         self.dow_emb = keras.layers.Embedding(7, 8, name="rr_dow_emb")
         self.delta_emb = keras.layers.Embedding(129, 12, name="rr_delta_emb")
-        self.rating_emb = keras.layers.Embedding(6, 8, name="rr_rating_emb")
 
         # Candidate encoder MLP
         self.cross_norm = keras.layers.LayerNormalization(epsilon=1e-5, name="cross_norm")
@@ -186,6 +185,7 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
 
         # Candidate -> History Cross-Attention
         if self._use_cross_attn:
+            self.rating_emb = keras.layers.Embedding(6, 8, name="rr_rating_emb")
             self.hist_in_proj = keras.layers.Dense(self._model_dim, activation="silu", name="hist_in_proj")
             self.ch_dist_bias = keras.layers.Embedding(
                 DIST_NUM_BUCKETS + 1, self._num_heads, embeddings_initializer="zeros", name="ch_dist_bias"

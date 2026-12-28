@@ -157,6 +157,12 @@ def main() -> None:
         k_candidates=args.k,
     )
 
+    model.ensure_built(
+        k_candidates=args.k,
+        max_seq_len=config.model.max_sequence_length,
+        old_len=config.dataset.history_profile_len,
+    )
+
     train_ds = make_stage2_dataset(
         mined / "stage2_train.tfrecord",
         batch_size=args.batch_size,
@@ -165,7 +171,7 @@ def main() -> None:
         history_profile_len=config.dataset.history_profile_len,
         is_training=True,
     )
-    val_ds = make_stage2_dataset(
+    val_ds_base = make_stage2_dataset(
         mined / "stage2_val.tfrecord",
         batch_size=args.batch_size,
         k_candidates=args.k,
@@ -174,6 +180,8 @@ def main() -> None:
         is_training=False,
         drop_remainder=len(devices) > 1,
     )
+    # Repeat val_ds when validation_steps is explicit so Keras steps_per_execution never hits StopIteration
+    val_ds = val_ds_base.repeat() if val_steps is not None else val_ds_base
 
     os.makedirs(args.model_dir, exist_ok=True)
     weights_path = os.path.join(args.model_dir, "reranker.weights.h5")
