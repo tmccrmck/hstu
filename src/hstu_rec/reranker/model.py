@@ -211,6 +211,9 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
             self.ch_dist_bias = _OneHotBias(DIST_NUM_BUCKETS + 1, self._num_heads, name="ch_dist_bias")
             self.ch_cat_bias = _OneHotBias(3, self._num_heads, name="ch_cat_bias")
             self.ch_hour_bias = _OneHotBias(14, self._num_heads, name="ch_hour_bias")
+            self.ch_sim_bias = keras.layers.Dense(
+                self._num_heads, use_bias=False, kernel_initializer="zeros", name="ch_sim_bias"
+            )
             self.cross_blocks = [
                 _BiasedAttentionBlock(self._model_dim, self._num_heads, dropout=dropout, name=f"cross_block_{i}")
                 for i in range(num_cross_layers)
@@ -220,6 +223,9 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
         if self._use_listwise_attn:
             self.cc_dist_bias = _OneHotBias(DIST_NUM_BUCKETS + 1, self._num_heads, name="cc_dist_bias")
             self.cc_cat_bias = _OneHotBias(2, self._num_heads, name="cc_cat_bias")
+            self.cc_sim_bias = keras.layers.Dense(
+                self._num_heads, use_bias=False, kernel_initializer="zeros", name="cc_sim_bias"
+            )
             self.listwise_blocks = [
                 _BiasedAttentionBlock(self._model_dim, self._num_heads, dropout=dropout, name=f"listwise_block_{i}")
                 for i in range(num_listwise_layers)
@@ -254,19 +260,17 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
         denom = keras.ops.maximum(keras.ops.sum(valid, axis=-1, keepdims=True), 1.0)
         return keras.ops.sum(emb * keras.ops.expand_dims(valid, axis=-1), axis=-2) / denom
 
-    def _item_content_parts(self, ids) -> list:
+    def _item_content_parts(self, ids, *, s1_vec=None, title_vec=None) -> list:
         parts = [
             self._pool_multi_cat(ids),
             self.price_emb(keras.ops.take(self._price, ids, axis=0)),
         ]
         if self._has_s1_emb:
-            parts.append(
-                self.s1_emb_proj(keras.ops.cast(keras.ops.take(self._s1_table, ids, axis=0), self.compute_dtype))
-            )
+            sv = s1_vec if s1_vec is not None else keras.ops.take(self._s1_table, ids, axis=0)
+            parts.append(self.s1_emb_proj(keras.ops.cast(sv, self.compute_dtype)))
         if self._has_titles:
-            parts.append(
-                self.title_proj(keras.ops.cast(keras.ops.take(self._title_embs, ids, axis=0), self.compute_dtype))
-            )
+            tv = title_vec if title_vec is not None else keras.ops.take(self._title_embs, ids, axis=0)
+            parts.append(self.title_proj(keras.ops.cast(tv, self.compute_dtype)))
         if self._has_sem:
             codes = keras.ops.take(self._sem_ids, ids, axis=0)
             for lvl, emb in enumerate(self.sem_embs):
@@ -294,6 +298,21 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
             )
             s1_mask = keras.ops.cast(keep, "float32") / (1.0 - self._stage1_score_dropout)
 
+        # Gather frozen Stage-1 & MiniLM vectors ONCE and share across similarity features + token encoders
+        cand_s1 = hist_s1 = old_s1 = None
+        if self._has_s1_emb:
+            cand_s1 = keras.ops.cast(keras.ops.take(self._s1_table, cand_ids, axis=0), self.compute_dtype)
+            hist_s1 = keras.ops.cast(keras.ops.take(self._s1_table, input_ids, axis=0), self.compute_dtype)
+            if old_ids is not None:
+                old_s1 = keras.ops.cast(
+                    keras.ops.take(self._s1_table, keras.ops.cast(old_ids, "int32"), axis=0),
+                    self.compute_dtype,
+                )
+        cand_title = hist_title = None
+        if self._has_titles:
+            cand_title = keras.ops.cast(keras.ops.take(self._title_embs, cand_ids, axis=0), self.compute_dtype)
+            hist_title = keras.ops.cast(keras.ops.take(self._title_embs, input_ids, axis=0), self.compute_dtype)
+
         feats = self.feature_extractor(
             cand_ids=cand_ids,
             stage1_scores=s1_scores,
@@ -303,6 +322,11 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
             target_timestamps=target_ts,
             old_ids=old_ids,
             stage1_score_mask=s1_mask,
+            cand_s1_emb=cand_s1,
+            hist_s1_emb=hist_s1,
+            old_s1_emb=old_s1,
+            cand_title_emb=cand_title,
+            hist_title_emb=hist_title,
         )
 
         # ---- Candidate tokens (B, K, d) ----
@@ -320,7 +344,9 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
             (keras.ops.shape(cand_ids)[0], k_len, keras.ops.shape(tgt_time_vec)[-1]),
         )
         cross_n = keras.ops.cast(self.cross_norm(feats["cross_feats"]), self.compute_dtype)
-        cand_parts = [cross_n, keras.ops.cast(tgt_time_k, self.compute_dtype)] + self._item_content_parts(cand_ids)
+        cand_parts = [cross_n, keras.ops.cast(tgt_time_k, self.compute_dtype)] + self._item_content_parts(
+            cand_ids, s1_vec=cand_s1, title_vec=cand_title
+        )
         c = self.cand_in_proj(keras.ops.concatenate(cand_parts, axis=-1))
         c = self.cand_in_proj2(self.cand_in_drop(c, training=training))
 
@@ -329,7 +355,7 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
 
         # ---- Candidate -> History Cross-Attention ----
         if self._use_cross_attn:
-            hist_parts = self._item_content_parts(input_ids) + [
+            hist_parts = self._item_content_parts(input_ids, s1_vec=hist_s1, title_vec=hist_title) + [
                 self.rating_emb(ratings),
                 self.hour_emb(feats["hist_hour"]),
                 self.dow_emb(feats["hist_dow"]),
@@ -338,10 +364,15 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
             h = self.hist_in_proj(keras.ops.concatenate(hist_parts, axis=-1))
             h = h * keras.ops.expand_dims(keras.ops.cast(hist_valid, h.dtype), axis=-1)
 
+            ch_sim_pair = keras.ops.cast(
+                keras.ops.stack([feats["ch_s1_sim"], feats["ch_title_sim"]], axis=-1),
+                self.compute_dtype,
+            )
             ch_bias = (
                 self.ch_dist_bias(feats["cand_hist_dist_buckets"])
                 + self.ch_cat_bias(feats["cand_hist_cat_match"])
                 + self.ch_hour_bias(feats["cand_hist_hour_diff"])
+                + keras.ops.cast(self.ch_sim_bias(ch_sim_pair), "float32")
             )  # (B, K, L, H)
             ch_bias = keras.ops.transpose(ch_bias, (0, 3, 1, 2))  # (B, H, K, L)
             for block in self.cross_blocks:
@@ -349,9 +380,14 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
 
         # ---- Listwise Candidate <-> Candidate Self-Attention ----
         if self._use_listwise_attn:
+            cc_sim_pair = keras.ops.cast(
+                keras.ops.stack([feats["cc_s1_sim"], feats["cc_title_sim"]], axis=-1),
+                self.compute_dtype,
+            )
             cc_bias = (
                 self.cc_dist_bias(feats["cand_cand_dist_buckets"])
                 + self.cc_cat_bias(feats["cand_cand_same_cat"])
+                + keras.ops.cast(self.cc_sim_bias(cc_sim_pair), "float32")
             )  # (B, K, K, H)
             cc_bias = keras.ops.transpose(cc_bias, (0, 3, 1, 2))  # (B, H, K, K)
             for block in self.listwise_blocks:

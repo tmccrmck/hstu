@@ -62,12 +62,29 @@ def test_reranker_feature_extractor_shapes_and_finiteness():
 
     meta = _synthetic_meta(40)
     batch = _synthetic_batch(40, b=3, k=12, seq_len=8, old_len=4)
+    rng = np.random.default_rng(19)
+    s1_t = rng.normal(0.0, 1.0, size=(41, 16)).astype(np.float32)
+    title_t = rng.normal(0.0, 1.0, size=(41, 24)).astype(np.float32)
     fe = RerankerFeatureExtractor(meta, vocab_size=40)
-    out = fe(**batch)
+    out = fe(
+        **batch,
+        cand_s1_emb=s1_t[batch["cand_ids"]],
+        hist_s1_emb=s1_t[batch["input_ids"]],
+        old_s1_emb=s1_t[batch["old_ids"]],
+        cand_title_emb=title_t[batch["cand_ids"]],
+        hist_title_emb=title_t[batch["input_ids"]],
+    )
 
     cf = np.asarray(out["cross_feats"])
     assert cf.shape == (3, 12, NUM_CROSS_FEATURES)
+    assert NUM_CROSS_FEATURES == 47
     assert np.isfinite(cf).all()
+    # Last 12 dense similarity features should be non-zero when embeddings are provided
+    assert np.any(np.abs(cf[:, :, -12:]) > 1e-4)
+    assert np.asarray(out["ch_s1_sim"]).shape == (3, 12, 8)
+    assert np.asarray(out["ch_title_sim"]).shape == (3, 12, 8)
+    assert np.asarray(out["cc_s1_sim"]).shape == (3, 12, 12)
+    assert np.asarray(out["cc_title_sim"]).shape == (3, 12, 12)
     assert np.asarray(out["cand_hist_dist_buckets"]).shape == (3, 12, 8)
     assert np.asarray(out["cand_hist_cat_match"]).shape == (3, 12, 8)
     assert np.asarray(out["cand_hist_hour_diff"]).shape == (3, 12, 8)

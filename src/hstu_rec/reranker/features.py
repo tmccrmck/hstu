@@ -14,7 +14,7 @@ from hstu_rec.spatial import _chord_dist_km, _unit_sphere_xyz
 from hstu_rec.static_tables import _TrainableOnlySerializationMixin, add_static_table
 
 NUM_STAGE1_SCORES = 5
-NUM_CROSS_FEATURES = 35
+NUM_CROSS_FEATURES = 47
 DIST_NUM_BUCKETS = 32
 
 
@@ -42,6 +42,32 @@ def _safe_min_dist(dist_km, valid_mask, fallback_km: float = 200.0):
     min_d = keras.ops.min(masked, axis=-1)
     any_v = keras.ops.any(valid_mask, axis=-1)
     return keras.ops.where(any_v, min_d, keras.ops.full_like(min_d, fallback_km))
+
+
+def _safe_max_sim(sim, valid_mask):
+    """Masked maximum similarity along last axis, returning ``0.0`` when no entries are valid."""
+    masked = keras.ops.where(valid_mask, sim, keras.ops.full_like(sim, -1e4))
+    max_s = keras.ops.max(masked, axis=-1)
+    any_v = keras.ops.any(valid_mask, axis=-1)
+    return keras.ops.where(any_v, max_s, keras.ops.zeros_like(max_s))
+
+
+def _safe_mean_sim(sim, valid_mask):
+    """Masked mean similarity along last axis, returning ``0.0`` when no entries are valid."""
+    vf = keras.ops.cast(valid_mask, "float32")
+    cnt = keras.ops.sum(vf, axis=-1)
+    return keras.ops.where(
+        keras.ops.greater(cnt, 0.0),
+        keras.ops.sum(sim * vf, axis=-1) / keras.ops.maximum(cnt, 1.0),
+        keras.ops.zeros_like(cnt),
+    )
+
+
+def _l2_norm_fast(x):
+    """L2-normalise along last axis in float32, returning original dtype for fast Tensor Core matmuls."""
+    xf = keras.ops.cast(x, "float32")
+    n = keras.ops.sqrt(keras.ops.sum(keras.ops.square(xf), axis=-1, keepdims=True) + 1e-6)
+    return keras.ops.cast(xf / n, x.dtype)
 
 
 def _row_zscore(x, valid_mask):
@@ -113,8 +139,13 @@ class RerankerFeatureExtractor(_TrainableOnlySerializationMixin, keras.layers.La
         target_timestamps,
         old_ids=None,
         stage1_score_mask=None,
+        cand_s1_emb=None,
+        hist_s1_emb=None,
+        old_s1_emb=None,
+        cand_title_emb=None,
+        hist_title_emb=None,
     ) -> dict:
-        """Compute cross-features ``(B, K, 35)`` and pairwise/temporal index tensors."""
+        """Compute cross-features ``(B, K, 47)`` and pairwise/temporal index tensors."""
         cand_ids = keras.ops.cast(cand_ids, "int32")           # (B, K)
         input_ids = keras.ops.cast(input_ids, "int32")         # (B, L)
         timestamps = keras.ops.cast(timestamps, "int32")       # (B, L)
@@ -420,7 +451,75 @@ class RerankerFeatureExtractor(_TrainableOnlySerializationMixin, keras.layers.La
             keras.ops.zeros_like(cand_avg_r),
         )
 
-        # Assemble 35 dense float32 cross-features: (B, K, 35)
+        # ---- 5. Dense Pairwise Candidate x History & Candidate x Candidate Similarities (12 features) ----
+        zeros_bk = keras.ops.zeros_like(cand_avg_r)
+        zeros_bkl = keras.ops.zeros(keras.ops.shape(ch_prim), dtype="float32")
+        zeros_bkk = keras.ops.zeros(keras.ops.shape(cc_same_cat), dtype="float32")
+        hist_valid_3d = keras.ops.expand_dims(hist_valid, axis=1)             # (B, 1, L)
+        last5_3d_b = keras.ops.expand_dims(last5_mask, axis=1)                # (B, 1, L)
+        star5_3d_b = keras.ops.expand_dims(keras.ops.logical_and(hist_valid, is_5star), axis=1)
+        last_gather_k = keras.ops.broadcast_to(
+            keras.ops.reshape(last_idx, (-1, 1, 1)),
+            (keras.ops.shape(cand_ids)[0], k_len, 1),
+        )
+
+        if cand_s1_emb is not None and hist_s1_emb is not None:
+            cs1 = _l2_norm_fast(cand_s1_emb)                                  # (B, K, D)
+            hs1 = _l2_norm_fast(hist_s1_emb)                                  # (B, L, D)
+            ch_s1_sim = keras.ops.cast(
+                keras.ops.matmul(cs1, keras.ops.transpose(hs1, (0, 2, 1))), "float32"
+            )
+            ch_s1_sim = keras.ops.where(hist_valid_3d, ch_s1_sim, zeros_bkl)
+            s1_last1 = keras.ops.squeeze(
+                keras.ops.take_along_axis(ch_s1_sim, last_gather_k, axis=2), axis=2
+            )
+            s1_max_last5 = _safe_max_sim(ch_s1_sim, last5_3d_b)
+            s1_max_5star = _safe_max_sim(ch_s1_sim, star5_3d_b)
+            s1_max_all50 = _safe_max_sim(ch_s1_sim, hist_valid_3d)
+            s1_mean_all50 = _safe_mean_sim(ch_s1_sim, hist_valid_3d)
+            s1_max_z = _row_zscore(s1_max_all50, cand_valid)
+            if old_ids is not None and old_s1_emb is not None:
+                os1 = _l2_norm_fast(old_s1_emb)                               # (B, P, D)
+                co_s1 = keras.ops.cast(
+                    keras.ops.matmul(cs1, keras.ops.transpose(os1, (0, 2, 1))), "float32"
+                )
+                old_v3 = keras.ops.expand_dims(keras.ops.not_equal(keras.ops.cast(old_ids, "int32"), 0), axis=1)
+                s1_max_old = _safe_max_sim(co_s1, old_v3)
+            else:
+                s1_max_old = zeros_bk
+            cc_s1_sim = keras.ops.cast(
+                keras.ops.matmul(cs1, keras.ops.transpose(cs1, (0, 2, 1))), "float32"
+            )
+            cc_s1_sim = keras.ops.where(cc_valid, cc_s1_sim, zeros_bkk)
+        else:
+            ch_s1_sim = zeros_bkl
+            cc_s1_sim = zeros_bkk
+            s1_last1 = s1_max_last5 = s1_max_5star = s1_max_all50 = s1_mean_all50 = s1_max_old = s1_max_z = zeros_bk
+
+        if cand_title_emb is not None and hist_title_emb is not None:
+            ct = _l2_norm_fast(cand_title_emb)                                # (B, K, Dt)
+            ht = _l2_norm_fast(hist_title_emb)                                # (B, L, Dt)
+            ch_title_sim = keras.ops.cast(
+                keras.ops.matmul(ct, keras.ops.transpose(ht, (0, 2, 1))), "float32"
+            )
+            ch_title_sim = keras.ops.where(hist_valid_3d, ch_title_sim, zeros_bkl)
+            t_last1 = keras.ops.squeeze(
+                keras.ops.take_along_axis(ch_title_sim, last_gather_k, axis=2), axis=2
+            )
+            t_max_last5 = _safe_max_sim(ch_title_sim, last5_3d_b)
+            t_max_5star = _safe_max_sim(ch_title_sim, star5_3d_b)
+            t_max_all50 = _safe_max_sim(ch_title_sim, hist_valid_3d)
+            t_max_z = _row_zscore(t_max_all50, cand_valid)
+            cc_title_sim = keras.ops.cast(
+                keras.ops.matmul(ct, keras.ops.transpose(ct, (0, 2, 1))), "float32"
+            )
+            cc_title_sim = keras.ops.where(cc_valid, cc_title_sim, zeros_bkk)
+        else:
+            ch_title_sim = zeros_bkl
+            cc_title_sim = zeros_bkk
+            t_last1 = t_max_last5 = t_max_5star = t_max_all50 = t_max_z = zeros_bk
+
+        # Assemble 47 dense float32 cross-features: (B, K, 47)
         extra_feats = keras.ops.stack(
             [
                 # Stage-1 derived (3; + 5 raw s1_feat_in = 8)
@@ -457,10 +556,24 @@ class RerankerFeatureExtractor(_TrainableOnlySerializationMixin, keras.layers.La
                 num_r_z,
                 same_cat_rank,
                 same_cat_r_delta,
+                # Dense Stage-1 embedding similarity (7)
+                s1_last1,
+                s1_max_last5,
+                s1_max_5star,
+                s1_max_all50,
+                s1_mean_all50,
+                s1_max_old,
+                s1_max_z,
+                # Dense MiniLM text/vibe similarity (5, popularity-unbiased!)
+                t_last1,
+                t_max_last5,
+                t_max_5star,
+                t_max_all50,
+                t_max_z,
             ],
             axis=-1,
-        )  # (B, K, 30)
-        cross_feats = keras.ops.concatenate([s1_feat_in / 10.0, extra_feats], axis=-1)  # (B, K, 35)
+        )  # (B, K, 42)
+        cross_feats = keras.ops.concatenate([s1_feat_in / 10.0, extra_feats], axis=-1)  # (B, K, 47)
         cross_feats = cross_feats * keras.ops.expand_dims(keras.ops.cast(cand_valid, "float32"), axis=-1)
 
         return {
@@ -470,6 +583,10 @@ class RerankerFeatureExtractor(_TrainableOnlySerializationMixin, keras.layers.La
             "cand_hist_hour_diff": cand_hist_hour_diff,
             "cand_cand_dist_buckets": cand_cand_dist_buckets,
             "cand_cand_same_cat": cand_cand_same_cat,
+            "ch_s1_sim": ch_s1_sim,
+            "ch_title_sim": ch_title_sim,
+            "cc_s1_sim": cc_s1_sim,
+            "cc_title_sim": cc_title_sim,
             "tgt_hour": tgt_hour,
             "tgt_dow": tgt_dow,
             "tgt_delta_b": tgt_delta_b,
