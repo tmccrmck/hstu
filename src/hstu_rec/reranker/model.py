@@ -14,6 +14,27 @@ from hstu_rec.reranker.features import (
 from hstu_rec.static_tables import _TrainableOnlySerializationMixin, add_static_table
 
 
+class _OneHotBias(keras.layers.Layer):
+    """Small discrete bucket -> per-head bias via dense matmul (avoids GPU scatter-add contention)."""
+
+    def __init__(self, num_buckets: int, num_heads: int, **kwargs):
+        super().__init__(**kwargs)
+        self._num_buckets = int(num_buckets)
+        self._num_heads = int(num_heads)
+        self.proj = keras.layers.Dense(
+            self._num_heads,
+            use_bias=False,
+            kernel_initializer="zeros",
+            name="bias_proj",
+        )
+
+    def call(self, idx):
+        oh = keras.ops.one_hot(
+            keras.ops.cast(idx, "int32"), self._num_buckets, dtype=self.compute_dtype
+        )
+        return keras.ops.cast(self.proj(oh), "float32")
+
+
 class _BiasedAttentionBlock(keras.layers.Layer):
     """Pre-LN Multi-Head Attention (cross or self) with additive per-head pairwise biases + SiLU FFN."""
 
@@ -187,15 +208,9 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
         if self._use_cross_attn:
             self.rating_emb = keras.layers.Embedding(6, 8, name="rr_rating_emb")
             self.hist_in_proj = keras.layers.Dense(self._model_dim, activation="silu", name="hist_in_proj")
-            self.ch_dist_bias = keras.layers.Embedding(
-                DIST_NUM_BUCKETS + 1, self._num_heads, embeddings_initializer="zeros", name="ch_dist_bias"
-            )
-            self.ch_cat_bias = keras.layers.Embedding(
-                3, self._num_heads, embeddings_initializer="zeros", name="ch_cat_bias"
-            )
-            self.ch_hour_bias = keras.layers.Embedding(
-                14, self._num_heads, embeddings_initializer="zeros", name="ch_hour_bias"
-            )
+            self.ch_dist_bias = _OneHotBias(DIST_NUM_BUCKETS + 1, self._num_heads, name="ch_dist_bias")
+            self.ch_cat_bias = _OneHotBias(3, self._num_heads, name="ch_cat_bias")
+            self.ch_hour_bias = _OneHotBias(14, self._num_heads, name="ch_hour_bias")
             self.cross_blocks = [
                 _BiasedAttentionBlock(self._model_dim, self._num_heads, dropout=dropout, name=f"cross_block_{i}")
                 for i in range(num_cross_layers)
@@ -203,12 +218,8 @@ class HSTUStage2Reranker(_TrainableOnlySerializationMixin, keras.Model):
 
         # Listwise Candidate <-> Candidate Self-Attention
         if self._use_listwise_attn:
-            self.cc_dist_bias = keras.layers.Embedding(
-                DIST_NUM_BUCKETS + 1, self._num_heads, embeddings_initializer="zeros", name="cc_dist_bias"
-            )
-            self.cc_cat_bias = keras.layers.Embedding(
-                2, self._num_heads, embeddings_initializer="zeros", name="cc_cat_bias"
-            )
+            self.cc_dist_bias = _OneHotBias(DIST_NUM_BUCKETS + 1, self._num_heads, name="cc_dist_bias")
+            self.cc_cat_bias = _OneHotBias(2, self._num_heads, name="cc_cat_bias")
             self.listwise_blocks = [
                 _BiasedAttentionBlock(self._model_dim, self._num_heads, dropout=dropout, name=f"listwise_block_{i}")
                 for i in range(num_listwise_layers)
